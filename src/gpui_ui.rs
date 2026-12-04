@@ -1925,7 +1925,7 @@ impl App {
             json!({"cmd": "set_fps", "fps": s.fps}),
             json!({"cmd": "set_render_mode", "mode": s.render_mode}),
             json!({"cmd": "set_loop", "on": matches!(s.play_mode, crate::playlist::PlayMode::SingleLoop)}),
-            json!({"cmd": "set_skin", "path": serde_json::Value::Null}),
+            json!({"cmd": "set_skin", "skin": serde_json::Value::Null, "force_colours": s.force_skin_colours}),
             json!({"cmd": "set_audio_device", "id": serde_json::Value::Null}),
             json!({"cmd": "set_ffmpeg_bins", "ffmpeg": serde_json::Value::Null, "ffprobe": serde_json::Value::Null}),
             json!({"cmd": "set_log", "on": false}),
@@ -2233,7 +2233,14 @@ impl App {
                 self.settings.reduce_anim = !self.settings.reduce_anim;
                 self.send(json!({"cmd": "set_hit_animations", "on": !self.settings.reduce_anim}));
             }
-            "force_skin_colours" => self.settings.force_skin_colours = !self.settings.force_skin_colours,
+            "force_skin_colours" => {
+                self.settings.force_skin_colours = !self.settings.force_skin_colours;
+                self.send(json!({
+                    "cmd": "set_skin",
+                    "skin": self.resolve_skin(),
+                    "force_colours": self.settings.force_skin_colours,
+                }));
+            }
             "display_unicode" => {
                 self.settings.display_unicode = !self.settings.display_unicode;
                 // 只是显示名切换:重新算一遍列表即可,不必重读整个曲库
@@ -2396,7 +2403,11 @@ impl App {
                 opts.extend(self.skins.iter().map(|(_, v)| v.clone()));
                 let cur = opts.iter().position(|v| v == &self.settings.skin).unwrap_or(0);
                 self.settings.skin = opts[(cur + 1) % opts.len()].clone();
-                self.send(json!({"cmd": "set_skin", "path": self.resolve_skin()}));
+                self.send(json!({
+                    "cmd": "set_skin",
+                    "skin": self.resolve_skin(),
+                    "force_colours": self.settings.force_skin_colours,
+                }));
             }
             "monitor" => {
                 let mut opts: Vec<Option<String>> = vec![None];
@@ -4070,7 +4081,11 @@ impl App {
             }
             DropKind::Skin => {
                 self.settings.skin = if value.is_empty() { None } else { Some(value) };
-                self.send(json!({"cmd": "set_skin", "path": self.resolve_skin()}));
+                self.send(json!({
+                    "cmd": "set_skin",
+                    "skin": self.resolve_skin(),
+                    "force_colours": self.settings.force_skin_colours,
+                }));
             }
             DropKind::Monitor => {
                 self.settings.monitor = if value.is_empty() { None } else { Some(value) };

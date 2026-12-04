@@ -144,7 +144,12 @@ pub enum Command {
     /// 热换打击音效采样。音频/时钟/判定/storyboard 全部保留;
     /// 无渲染会话时(纯音频/未加载)仅更新皮肤与后续加载参数。
     /// `skin`:已解析的皮肤目录路径(None = 内置 Argon)。
-    SetSkin { skin: Option<String>, force_colours: bool },
+    SetSkin {
+        #[serde(default, alias = "path")]
+        skin: Option<String>,
+        #[serde(default)]
+        force_colours: bool,
+    },
     /// BGM 淡入淡出(换曲淡出旧曲、起播淡入;只作用于 BGM)。
     SetFade { on: bool },
     /// 隐藏游玩画面模式:只渲染背景 + storyboard,隐藏 note/滑条/转盘/光标

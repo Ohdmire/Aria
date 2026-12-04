@@ -304,8 +304,10 @@ pub fn amplitude_to_decibels(amplitude: f32) -> Decibels {
 }
 
 /// osu 打击位置 x(0..512)→ kira 声像(0..1)。
+/// `OsuSetting.PositionalHitsoundsLevel` 默认 `0.2f`(`OsuConfigManager.cs:147`),
+/// 乘 2 得系数 `0.4` → `[-0.20, +0.20]` → kira `[0.40, 0.60]`。
 pub fn osu_panning(x: f32) -> f32 {
-    let b = (1.6 * (x as f64 / 512.0 - 0.5) * 100.0).round() / 100.0;
+    let b = (0.4 * (x as f64 / 512.0 - 0.5) * 100.0).round() / 100.0;
     ((b.clamp(-1.0, 1.0) + 1.0) / 2.0).clamp(0.0, 1.0) as f32
 }
 
@@ -622,8 +624,8 @@ mod tests {
     /// 的话 kira 会收到越界 panning。
     #[test]
     fn osu_panning_clamps_out_of_range_positions() {
-        assert!((osu_panning(0.0) - 0.1).abs() < 1e-6, "最左:bal=-0.8 → 0.1");
-        assert!((osu_panning(512.0) - 0.9).abs() < 1e-6, "最右:bal=+0.8 → 0.9");
+        assert!((osu_panning(0.0) - 0.4).abs() < 1e-6, "最左:bal=-0.2 → 0.4");
+        assert!((osu_panning(512.0) - 0.6).abs() < 1e-6, "最右:bal=+0.2 → 0.6");
         assert_eq!(osu_panning(256.0), 0.5);
         for x in [1518500608.0f32, -1518500608.0, 1.0e30, -1.0e30] {
             let p = osu_panning(x);
