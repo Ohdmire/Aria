@@ -1668,6 +1668,7 @@ impl WallApp {
         for (_, _, h) in self.loop_playbacks.iter_mut() {
             h.pause(tween);
         }
+        self.send_status();
     }
 
     /// 遮挡恢复:FsSleep 先重建渲染会话(数秒),就绪后再续播 ——
@@ -1697,6 +1698,7 @@ impl WallApp {
             for (_, _, h) in self.loop_playbacks.iter_mut() {
                 h.resume(tween);
             }
+            self.send_status();
         }
     }
 
@@ -3138,6 +3140,8 @@ impl WallApp {
                 for (_, _, h) in self.loop_playbacks.iter_mut() {
                     h.pause(tween);
                 }
+                // 立即向 UI 回报最新位置与暂停态,避免等待下一次每秒轮询
+                self.send_status();
             }
             Command::Resume => {
                 self.user_paused = false;
@@ -3155,6 +3159,7 @@ impl WallApp {
                     for (_, _, h) in self.loop_playbacks.iter_mut() {
                         h.resume(tween);
                     }
+                    self.send_status();
                 }
             }
             Command::Seek { ms } => {

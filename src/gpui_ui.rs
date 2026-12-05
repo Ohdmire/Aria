@@ -400,6 +400,8 @@ struct PlayStatus {
     t: f64,
     playing: bool,
     duration: f64,
+    /// 子进程回报的有效播放速率(含 DT/HT mod × 用户倍速;未上报时为 0)。
+    speed: f64,
     ended: bool,
     /// 子进程每次 Load 完成(loaded 事件)自增,用来判断新曲是否真的就绪。
     load_seq: u64,
@@ -1607,8 +1609,47 @@ impl App {
         let Some(child) = &self.child else { return };
         let cmd = if self.playing { "pause" } else { "resume" };
         if child.send_raw(&format!("{{\"cmd\":\"{cmd}\"}}")).is_ok() {
-            self.playing = !self.playing;
+            let now = std::time::Instant::now();
+            if self.playing {
+                // 暂停瞬间把已插值的显示位置固化下来,避免进度条回退到上次状态上报点
+                let (dur, eff_speed) = self.status_dur_and_speed();
+                self.prog_ms = interp_progress_secs(
+                    self.prog_ms,
+                    self.prog_at,
+                    now,
+                    true,
+                    self.awaiting_start,
+                    eff_speed,
+                    dur,
+                );
+                self.prog_at = now;
+                self.playing = false;
+            } else {
+                // 恢复瞬间重置插值起点:否则 `prog_at.elapsed()` 会把整段暂停耗时
+                // 一次性加到进度条上,等下次子进程回报状态时再弹回来
+                self.prog_at = now;
+                self.playing = true;
+            }
+            // 同步覆盖共享状态中的 playing,避免在子进程回推新 status 前被旧值拍回
+            if let Ok(mut st) = self.status.lock() {
+                st.playing = self.playing;
+            }
         }
+    }
+
+    fn status_dur_and_speed(&self) -> (f64, f64) {
+        let st = self.status.lock().unwrap();
+        let dur = if st.duration > 0.0 {
+            st.duration
+        } else {
+            self.queue.get(self.pos).map(|q| q.length_ms / 1000.0).unwrap_or(0.0)
+        };
+        let eff_speed = if st.speed > 0.0 {
+            st.speed
+        } else {
+            f64::from(self.settings.speed).max(0.25)
+        };
+        (dur, eff_speed)
     }
 
     fn step(&mut self, delta: isize) {
@@ -3040,7 +3081,17 @@ impl App {
                 dirty = true;
             }
         } else {
+            let was_playing = self.playing;
             self.playing = playing;
+            if !was_playing && playing {
+                // 遮挡恢复/子进程侧恢复播放时同样要重置插值锚点,防止把暂停时长算进 elapsed
+                self.prog_at = std::time::Instant::now();
+                dirty = true;
+            } else if was_playing && !playing {
+                self.prog_ms = t;
+                self.prog_at = std::time::Instant::now();
+                dirty = true;
+            }
             // seek 后 400ms 内忽略迟到的旧状态,避免进度条被拉回去
             if self.seek_guard.elapsed().as_millis() < 400 {
                 // 只同步播放状态,不重锚
@@ -3048,6 +3099,9 @@ impl App {
                 self.prog_ms = t;
                 self.prog_at = std::time::Instant::now();
                 dirty = true;
+            } else if !playing {
+                // 暂停期间保持锚点紧贴当前时刻,彻底杜绝旧 Instant 残留
+                self.prog_at = std::time::Instant::now();
             }
         }
         // 播放中正常刷新(250ms),进度条平滑
@@ -3356,9 +3410,13 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
                     Some("status") => {
                         let t = v["tMs"].as_f64().or_else(|| v["t_ms"].as_f64()).unwrap_or(0.0);
                         let playing = v["playing"].as_bool().unwrap_or(false);
+                        let speed = v["speed"].as_f64().unwrap_or(0.0);
                         if let Ok(mut st) = status.lock() {
                             st.t = t / 1000.0;
                             st.playing = playing;
+                            if speed > 0.0 {
+                                st.speed = speed;
+                            }
                         }
                     }
                     Some("loaded") => {
@@ -7262,24 +7320,17 @@ impl App {
 
     fn play_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let (t, dur) = {
-            let st = self.status.lock().unwrap();
-            let dur = if st.duration > 0.0 {
-                st.duration
-            } else {
-                self.queue.get(self.pos).map(|q| q.length_ms / 1000.0).unwrap_or(0.0)
-            };
-            drop(st);
+            let (dur, eff_speed) = self.status_dur_and_speed();
             // 子进程每秒才报一次状态,这里用本地时钟插值,避免进度条一格一格跳
-            let mut t = self.prog_ms;
-            // 新曲还没报回状态(正在 load)时不要本地插值,否则进度条
-            // 会在真正开始播放前先自己走一段。
-            if self.playing && !self.awaiting_start {
-                let elapsed = self.prog_at.elapsed().as_secs_f64();
-                t += elapsed * f64::from(self.settings.speed).max(0.25);
-                if dur > 0.0 {
-                    t = t.min(dur);
-                }
-            }
+            let t = interp_progress_secs(
+                self.prog_ms,
+                self.prog_at,
+                std::time::Instant::now(),
+                self.playing,
+                self.awaiting_start,
+                eff_speed,
+                dur,
+            );
             (t, dur)
         };
         let frac = if dur > 0.0 { (t / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -9248,9 +9299,60 @@ mod shuffle_tests {
     }
 }
 
+/// 本地进度条插值:子进程每秒才报一次 `Status`,播放中按 `prog_at` 到 `now`
+/// 的耗时平滑推进;暂停中或新曲尚在 load 时严格冻结在 `prog_secs`,绝不累加耗时。
+fn interp_progress_secs(
+    prog_secs: f64,
+    prog_at: std::time::Instant,
+    now: std::time::Instant,
+    playing: bool,
+    awaiting_start: bool,
+    eff_speed: f64,
+    dur_secs: f64,
+) -> f64 {
+    let mut t = prog_secs;
+    if playing && !awaiting_start {
+        let elapsed = now.saturating_duration_since(prog_at).as_secs_f64();
+        t += elapsed * eff_speed.max(0.25);
+        if dur_secs > 0.0 {
+            t = t.min(dur_secs);
+        }
+    }
+    t
+}
+
 #[cfg(test)]
 mod mods_tests {
     use super::*;
+
+    /// 暂停→恢复期间重锚 `prog_at`:即使暂停 20 秒,恢复瞬间时间不得前冲再弹回。
+    #[test]
+    fn pause_resume_reanchors_progress_without_forward_spike() {
+        let t0 = std::time::Instant::now();
+        let dur = 180.0;
+        // 播到 30.0s 暂停 0.5s 后固化,再停 20s 后恢复
+        let t_pause = t0 + std::time::Duration::from_millis(500);
+        let frozen = interp_progress_secs(30.0, t0, t_pause, true, false, 1.0, dur);
+        assert!((frozen - 30.5).abs() < 1e-6);
+
+        let t_resume = t_pause + std::time::Duration::from_secs(20);
+        // 暂停态查询保持冻结
+        assert_eq!(interp_progress_secs(frozen, t_pause, t_resume, false, false, 1.0, dur), frozen);
+        // 恢复时将 prog_at 重置为 t_resume:恢复瞬间不叠加 20s 暂停时长
+        let at_resume = interp_progress_secs(frozen, t_resume, t_resume, true, false, 1.0, dur);
+        assert!((at_resume - 30.5).abs() < 1e-6);
+        // 恢复后 200ms 按有效速率(如 DT 1.5x)正常推进 0.3s
+        let after_dt = interp_progress_secs(
+            frozen,
+            t_resume,
+            t_resume + std::time::Duration::from_millis(200),
+            true,
+            false,
+            1.5,
+            dur,
+        );
+        assert!((after_dt - 30.8).abs() < 1e-6);
+    }
 
     /// 导入/快速选项的 mods 互斥:HR↔EZ、DT/HT/NC 三选一,再点取消。
     #[test]
