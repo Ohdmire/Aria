@@ -15,17 +15,28 @@
 //! [`AudioOut::timeline_scale`]。
 
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
-use kira::sound::streaming::StreamingSoundData;
-use kira::sound::streaming::{StreamingSoundHandle, StreamingSoundSettings};
+use kira::sound::streaming::{
+    Decoder as StreamingDecoder, StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings,
+};
 use kira::sound::{FromFileError, PlaybackState};
 use kira::{
-    AudioManager, AudioManagerSettings, Decibels, Panning, PlaybackRate, Tween,
+    AudioManager, AudioManagerSettings, Decibels, Frame, Panning, PlaybackRate, Tween,
     // cpal 经 kira re-export 借用(同一实例,选设备 API 的类型就是它),
     // 本工程不直接依赖 cpal
     backend::cpal::{CpalBackendSettings, cpal},
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use symphonia::core::audio::{
+    Audio, AudioBuffer, GenericAudioBufferRef,
+    conv::{FromSample, IntoSample},
+    sample::Sample,
+};
+use symphonia::core::codecs::{CodecParameters, audio::AudioDecoder};
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::units::Timestamp;
 
 use osu_replay_render::hitsound::{HitsoundEvent, SampleSlot};
 
@@ -393,27 +404,62 @@ impl AudioOut {
         // 否则换曲后残留的打击音会盖到新曲开头
         self.stop_hits(if fade_ms > 0.0 { 120.0 } else { 0.0 });
         self.timeline_scale = timeline_scale.max(1e-6);
-        match StreamingSoundData::from_file(bgm_path) {
-            Ok(data) => {
-                // 起播即带速率与目标音量(起播后再 set 会有按默认值
-                // 直出的瞬态)
-                let mut settings = StreamingSoundSettings::new()
-                    .playback_rate(rate.clamp(0.05, 16.0) as f64)
-                    .volume(amplitude_to_decibels(self.master * self.bgm_volume));
-                if fade_ms > 0.0 {
-                    settings = settings.fade_in_tween(fade_tween(fade_ms));
+        let build_settings = |duration_secs: f64| -> StreamingSoundSettings {
+            // 起播即带速率与目标音量(起播后再 set 会有按默认值直出的瞬态)
+            let mut settings = StreamingSoundSettings::new()
+                .playback_rate(rate.clamp(0.05, 16.0) as f64)
+                .volume(amplitude_to_decibels(self.master * self.bgm_volume));
+            if fade_ms > 0.0 {
+                settings = settings.fade_in_tween(fade_tween(fade_ms));
+            }
+            if start_ms > 250.0 {
+                let raw_secs = start_ms as f64 / 1000.0 / self.timeline_scale;
+                // 钳制在音频真实时长内:谱面末尾常比 BGM 长一截,直接按原值 seek 会 OutOfRange
+                let clamped = if duration_secs > 0.0 {
+                    raw_secs.clamp(0.0, (duration_secs - 0.05).max(0.0))
+                } else {
+                    0.0
+                };
+                if clamped > 0.0 {
+                    settings = settings.start_position(clamped);
                 }
-                if start_ms > 250.0 {
-                    settings =
-                        settings.start_position(start_ms as f64 / 1000.0 / self.timeline_scale);
+            }
+            settings
+        };
+
+        // 优先走自研 SymphoniaStreamDecoder(修正 kira 0.12.6 的 start_ts 偏移与 0ms 无谓 seek);
+        // 若容器头缺失总帧数或极少数畸形文件流式起播仍失败,自动回退到顺序解码的 StaticStreamDecoder。
+        let stream_err = match SymphoniaStreamDecoder::from_file(bgm_path) {
+            Ok(dec) => {
+                let data = StreamingSoundData::from_decoder(dec);
+                let settings = build_settings(data.duration().as_secs_f64());
+                match self.manager.play(data.with_settings(settings)) {
+                    Ok(h) => {
+                        self.bgm = Some(h);
+                        return true;
+                    }
+                    Err(e) => format!("流式起播失败: {e:?}"),
                 }
+            }
+            Err(e) => format!("流式打开失败: {e:?}"),
+        };
+
+        log::warn!(
+            "BGM 流式路径异常({stream_err}),尝试顺序解码回退: {} (start={:.0}ms)",
+            bgm_path.display(),
+            start_ms
+        );
+        match StaticStreamDecoder::from_file(bgm_path) {
+            Ok(dec) => {
+                let data = StreamingSoundData::from_decoder(dec);
+                let settings = build_settings(data.duration().as_secs_f64());
                 match self.manager.play(data.with_settings(settings)) {
                     Ok(h) => {
                         self.bgm = Some(h);
                         true
                     }
                     Err(e) => {
-                        log::warn!("BGM 流式起播失败: {e:?}");
+                        log::warn!("BGM 回退起播失败 {}: {e:?}", bgm_path.display());
                         false
                     }
                 }
@@ -585,6 +631,215 @@ impl AudioOut {
     }
 }
 
+/// 将相对帧号 `index` 映射为容器时间戳(加上音轨 `start_ts` 并钳制在 `[0, num_frames]`),
+/// 避免首包 granule 非零的 OGG 在 seek(0) 时因 `0 < track.start_ts` 触发 OutOfRange。
+fn seek_target_ts(index: usize, start_ts: i64, num_frames: usize) -> Timestamp {
+    let clamped = index.min(num_frames) as i64;
+    Timestamp::new(start_ts.saturating_add(clamped))
+}
+
+/// 将容器实际落点时间戳还原为相对音轨起点的逻辑帧号。
+fn seek_actual_rel(actual_ts: Timestamp, start_ts: i64, num_frames: usize) -> usize {
+    actual_ts.get().saturating_sub(start_ts).clamp(0, num_frames as i64) as usize
+}
+
+/// 流式 Symphonia 解码器:替代 `kira 0.12.6` 内置 `SymphoniaDecoder`。
+///
+/// 解决两处上游缺陷:
+/// 1. `kira` 的 `DecodeScheduler::new` 在 `start_position = 0` 时也会强行
+///    `seek(0)`,且忽略 `track.start_ts` —— 首帧 `start_ts > 0` 的 OGG 会直接
+///    报 `SeekError(OutOfRange)`。本解码器在刚打开且目标为 0 时直接跳过 seek,
+///    真正 seek 时统一叠加 `start_ts` 并钳制上界。
+/// 2. 探测时附带文件扩展名 Hint,并兼容任意声道位深转换。
+struct SymphoniaStreamDecoder {
+    format_reader: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    sample_rate: u32,
+    num_frames: usize,
+    track_id: u32,
+    /// 容器音轨的起始时间戳(常见为 0;裁剪/重封装 OGG 可能为正数)。
+    start_ts: i64,
+    /// 流尚未读取过任何包也未 seek 离开开头:此时 `seek(0)` 是无害空操作。
+    at_start: bool,
+}
+
+impl SymphoniaStreamDecoder {
+    fn from_file(path: &Path) -> Result<Self, FromFileError> {
+        let file = std::fs::File::open(path)?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let format_reader = symphonia::default::get_probe().probe(
+            &hint,
+            mss,
+            Default::default(),
+            Default::default(),
+        )?;
+        let default_track = format_reader
+            .default_track(TrackType::Audio)
+            .ok_or(FromFileError::NoDefaultTrack)?;
+        let audio_params = match default_track.codec_params.as_ref() {
+            Some(CodecParameters::Audio(p)) => p,
+            _ => return Err(FromFileError::NoDefaultTrack),
+        };
+        let sample_rate = audio_params
+            .sample_rate
+            .ok_or(FromFileError::UnknownSampleRate)?;
+        let num_frames = default_track
+            .num_frames
+            .ok_or(FromFileError::UnknownDuration)?
+            .try_into()
+            .map_err(|_| FromFileError::UnknownDuration)?;
+        let start_ts = default_track.start_ts.get();
+        let track_id = default_track.id;
+        let decoder =
+            symphonia::default::get_codecs().make_audio_decoder(audio_params, &Default::default())?;
+        Ok(Self {
+            format_reader,
+            decoder,
+            sample_rate,
+            num_frames,
+            track_id,
+            start_ts,
+            at_start: true,
+        })
+    }
+}
+
+impl StreamingDecoder for SymphoniaStreamDecoder {
+    type Error = FromFileError;
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn num_frames(&self) -> usize {
+        self.num_frames
+    }
+
+    fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
+        self.at_start = false;
+        let packet = loop {
+            match self.format_reader.next_packet()? {
+                Some(packet) if packet.track_id == self.track_id => break packet,
+                Some(_) => continue,
+                None => return Ok(vec![]),
+            }
+        };
+        let buffer = self.decoder.decode(&packet)?;
+        load_frames_from_buffer_ref(&buffer)
+    }
+
+    fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
+        let clamped = index.min(self.num_frames);
+        // 刚打开文件就在流起点:跳过无意义 seek,避免 0ms 起播触发 demuxer 边界异常
+        if clamped == 0 && self.at_start {
+            return Ok(0);
+        }
+        let target = seek_target_ts(clamped, self.start_ts, self.num_frames);
+        let seeked_to = self.format_reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: target,
+                track_id: self.track_id,
+            },
+        )?;
+        self.decoder.reset();
+        self.at_start = false;
+        Ok(seek_actual_rel(seeked_to.actual_ts, self.start_ts, self.num_frames))
+    }
+}
+
+/// 顺序解码回退适配器:当极少数畸形容器无法流式打开/seek 时,用
+/// `StaticSoundData::from_file` 顺序解码到内存并包装为 `StreamingDecoder`,
+/// 保证任何可读音频都能零报错起播与任意位置 seek。
+struct StaticStreamDecoder {
+    frames: Arc<[Frame]>,
+    sample_rate: u32,
+    cursor: usize,
+}
+
+impl StaticStreamDecoder {
+    const CHUNK_FRAMES: usize = 2048;
+
+    fn from_file(path: &Path) -> Result<Self, FromFileError> {
+        let data = StaticSoundData::from_file(path)?;
+        Ok(Self {
+            frames: data.frames,
+            sample_rate: data.sample_rate,
+            cursor: 0,
+        })
+    }
+}
+
+impl StreamingDecoder for StaticStreamDecoder {
+    type Error = FromFileError;
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn num_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
+        if self.cursor >= self.frames.len() {
+            return Ok(vec![]);
+        }
+        let end = (self.cursor + Self::CHUNK_FRAMES).min(self.frames.len());
+        let chunk = self.frames[self.cursor..end].to_vec();
+        self.cursor = end;
+        Ok(chunk)
+    }
+
+    fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
+        self.cursor = index.min(self.frames.len());
+        Ok(self.cursor)
+    }
+}
+
+fn load_frames_from_buffer_ref(
+    buffer: &GenericAudioBufferRef,
+) -> Result<Vec<Frame>, FromFileError> {
+    match buffer {
+        GenericAudioBufferRef::U8(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::U16(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::U24(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::U32(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::S8(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::S16(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::S24(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::S32(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::F32(b) => load_frames_from_buffer(b),
+        GenericAudioBufferRef::F64(b) => load_frames_from_buffer(b),
+    }
+}
+
+fn load_frames_from_buffer<S: Sample>(buffer: &AudioBuffer<S>) -> Result<Vec<Frame>, FromFileError>
+where
+    f32: FromSample<S>,
+{
+    match buffer.num_planes() {
+        1 => Ok(buffer
+            .plane(0)
+            .unwrap()
+            .iter()
+            .map(|s| Frame::from_mono((*s).into_sample()))
+            .collect()),
+        2 => Ok(buffer
+            .plane(0)
+            .unwrap()
+            .iter()
+            .zip(buffer.plane(1).unwrap().iter())
+            .map(|(l, r)| Frame::new((*l).into_sample(), (*r).into_sample()))
+            .collect()),
+        _ => Err(FromFileError::UnsupportedChannelConfiguration),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +888,43 @@ mod tests {
         }
         assert_eq!(osu_panning(1518500608.0), 1.0, "越界 → 硬右");
         assert_eq!(osu_panning(-1518500608.0), 0.0, "越界 → 硬左");
+    }
+
+    /// 音轨 `start_ts > 0`(如带非零首包 granule 的 OGG)时,seek 目标必须叠加
+    /// `start_ts` 且不超 `num_frames`,落点时间戳需还原为相对逻辑帧号。
+    #[test]
+    fn seek_timestamp_offsets_by_track_start_ts_and_clamps() {
+        // 常规 start_ts = 0
+        assert_eq!(seek_target_ts(0, 0, 1000).get(), 0);
+        assert_eq!(seek_target_ts(500, 0, 1000).get(), 500);
+        assert_eq!(seek_target_ts(5000, 0, 1000).get(), 1000);
+        // MP3 pre-roll 返回负 actual_ts 时还原为 0
+        assert_eq!(seek_actual_rel(Timestamp::new(-576), 0, 1000), 0);
+
+        // 带非零首包偏移的 OGG: start_ts = 2048
+        assert_eq!(seek_target_ts(0, 2048, 10_000).get(), 2048);
+        assert_eq!(seek_target_ts(3000, 2048, 10_000).get(), 5048);
+        assert_eq!(seek_target_ts(99_999, 2048, 10_000).get(), 12_048);
+        assert_eq!(seek_actual_rel(Timestamp::new(2048), 2048, 10_000), 0);
+        assert_eq!(seek_actual_rel(Timestamp::new(5000), 2048, 10_000), 2952);
+        assert_eq!(seek_actual_rel(Timestamp::new(1024), 2048, 10_000), 0);
+    }
+
+    /// 顺序解码回退适配器:任意位置 seek(含越界)均钳制到合法范围并正确出帧。
+    #[test]
+    fn static_stream_decoder_seeks_and_decodes_cleanly() {
+        let frames: Arc<[Frame]> = (0..10).map(|i| Frame::from_mono(i as f32)).collect();
+        let mut dec = StaticStreamDecoder {
+            frames,
+            sample_rate: 44_100,
+            cursor: 0,
+        };
+        assert_eq!(dec.seek(0).unwrap(), 0);
+        assert_eq!(dec.seek(4).unwrap(), 4);
+        let chunk = dec.decode().unwrap();
+        assert_eq!(chunk.len(), 6);
+        assert_eq!(chunk[0].left, 4.0);
+        assert_eq!(dec.decode().unwrap().len(), 0);
+        assert_eq!(dec.seek(999).unwrap(), 10);
     }
 }
