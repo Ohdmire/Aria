@@ -32,8 +32,9 @@ use osu_replay_render::render::Renderer;
 pub const FOURCC_ARGB8888: u32 = 0x3432_5241;
 /// 与 QML 控件约定的握手版本。
 const PROTO_VERSION: u32 = 1;
-/// 三缓冲:写者要连续推进 3 帧才会绕回读者正在采样的那块。
-const SLOTS: usize = 3;
+/// 四缓冲:支持 1 帧异步 GPU 流水线(1 槽 GPU 在写 + 1 槽上一帧待发 +
+/// 1 槽 plasmashell 正在采样 + 1 槽富余),高刷下零写读冲突。
+const SLOTS: usize = 4;
 
 /// 一个导出槽位。image/memory 的所有权在 `DropCallback` 里,纹理 drop 时
 /// 才 destroy/free,所以这里只留 fd / 行距 / 拷贝目标。
@@ -49,6 +50,11 @@ pub struct Exporter {
     height: u32,
     slots: Vec<Slot>,
     next: usize,
+    /// 首帧尚未发布:首帧立即同步发布避免黑屏延迟,之后切入 1 帧流水线。
+    first_frame: bool,
+    /// 上一帧在途 GPU 提交(槽位下标 + SubmissionIndex):下一帧提交后再等
+    /// 上一帧完成并发布,让 CPU 建帧与 GPU 渲染并行,消除每帧 PollType::Wait 气泡。
+    pending: Option<(usize, wgpu::SubmissionIndex)>,
     socket: Option<PathBuf>,
 }
 
@@ -59,32 +65,41 @@ impl Exporter {
         let (width, height) = (renderer.width, renderer.height);
         let device = renderer.device();
         // as_hal 的返回值借用期不能带出回调,整段创建都在回调里做完。
-        let slots = unsafe {
-            device.as_hal::<wgpu::hal::api::Vulkan, _, Result<Vec<Slot>, String>>(|d| {
+        let (slots, device_local) = unsafe {
+            device.as_hal::<wgpu::hal::api::Vulkan, _, Result<(Vec<Slot>, bool), String>>(|d| {
                 let hal_dev = d.ok_or("dmabuf 需要 wgpu 的 Vulkan 后端(WGPU_BACKEND=vulkan)")?;
                 let raw_device = hal_dev.raw_device();
                 let vk_device = raw_device.handle();
+                let mem_props = hal_dev
+                    .shared_instance()
+                    .raw_instance()
+                    .get_physical_device_memory_properties(hal_dev.raw_physical_device());
                 let get_memory_fd = load_get_memory_fd(vk_device)?;
                 let mut slots = Vec::with_capacity(SLOTS);
+                let mut is_vram = false;
                 for _ in 0..SLOTS {
-                    slots.push(create_slot(
+                    let (slot, vram) = create_slot(
                         device,
                         hal_dev,
                         raw_device,
                         vk_device,
+                        &mem_props,
                         get_memory_fd,
                         width,
                         height,
-                    )?);
+                    )?;
+                    is_vram = vram;
+                    slots.push(slot);
                 }
-                Ok(slots)
+                Ok((slots, is_vram))
             })?
         };
         log::info!(
-            "[kde] dmabuf 零拷贝就绪:{}x{} × {} 槽(线性 tiling)",
+            "[kde] dmabuf 零拷贝就绪:{}x{} × {} 槽(线性 tiling, {})",
             width,
             height,
-            SLOTS
+            SLOTS,
+            if device_local { "VRAM DEVICE_LOCAL" } else { "系统内存回退" }
         );
 
         let mut exporter = Exporter {
@@ -92,6 +107,8 @@ impl Exporter {
             height,
             slots,
             next: 0,
+            first_frame: true,
+            pending: None,
             socket: None,
         };
         if let Err(e) = exporter.serve() {
@@ -101,9 +118,18 @@ impl Exporter {
         Ok(exporter)
     }
 
-    /// 把渲染目标拷进下一个 dmabuf 槽位,返回槽位下标。
-    /// 用 wgpu 的 encoder 提交,提交后 `poll(Wait)` 确保 GPU 写完再谈发布。
-    pub fn copy_frame(&mut self, renderer: &Renderer) -> Result<usize, String> {
+    /// 将场景命令与 dmabuf 拷贝合并为**单次提交**,并走 1 帧异步流水线:
+    /// - 首帧立即等待完成并发布(避免起播黑屏);
+    /// - 后续帧提交本帧后只等待**上一帧**的 `SubmissionIndex` 完成再发布上一帧,
+    ///   让本帧 GPU 执行与下一帧 CPU 场景构建并行,消除每帧排干管线的停顿。
+    ///
+    /// 返回 `Some(stride)` 表示应当递增共享内存 `seq` 发布刚完成的槽位;
+    /// 槽位严格按 `0, 1, ..., SLOTS-1` 顺序发布,满足读者 `(seq - 1) % SLOTS`。
+    pub fn submit_and_publish(
+        &mut self,
+        renderer: &Renderer,
+        mut enc: wgpu::CommandEncoder,
+    ) -> Option<u32> {
         let idx = self.next % SLOTS;
         self.next = (self.next + 1) % SLOTS;
         let src = renderer.target_texture().as_image_copy();
@@ -113,19 +139,19 @@ impl Exporter {
             height: self.height,
             depth_or_array_layers: 1,
         };
-        let device = renderer.device();
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("aria dmabuf copy"),
-        });
         enc.copy_texture_to_texture(src, dst, extent);
-        renderer.queue().submit(Some(enc.finish()));
-        // 等这一帧真正写完,消费端看到序号时图像一定是完整的。
-        let _ = device.poll(wgpu::PollType::Wait);
-        Ok(idx)
-    }
-
-    pub fn slot_stride(&self, idx: usize) -> u32 {
-        self.slots[idx].stride as u32
+        let sub = renderer.queue().submit(Some(enc.finish()));
+        let device = renderer.device();
+        if self.first_frame {
+            self.first_frame = false;
+            let _ = device.poll(wgpu::PollType::WaitForSubmissionIndex(sub));
+            return Some(self.slots[idx].stride as u32);
+        }
+        if let Some((prev_idx, prev_sub)) = self.pending.replace((idx, sub)) {
+            let _ = device.poll(wgpu::PollType::WaitForSubmissionIndex(prev_sub));
+            return Some(self.slots[prev_idx].stride as u32);
+        }
+        None
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -226,11 +252,36 @@ unsafe fn load_get_memory_fd(
     Ok(unsafe { std::mem::transmute(p) })
 }
 
+/// 挑选 dmabuf 内存类型:优先 `DEVICE_LOCAL_BIT`(留在 VRAM 内,避免每帧
+/// 1440p 画面经 PCIe 往返系统内存),无可用 VRAM 类型时才回退首个兼容类型。
+fn select_dmabuf_memory_type(
+    type_bits: u32,
+    props: &vk::PhysicalDeviceMemoryProperties,
+) -> Option<(u32, bool)> {
+    let count = props.memory_type_count.min(32);
+    for i in 0..count {
+        if (type_bits & (1 << i)) != 0
+            && props.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            return Some((i, true));
+        }
+    }
+    for i in 0..count {
+        if (type_bits & (1 << i)) != 0 {
+            return Some((i, false));
+        }
+    }
+    None
+}
+
 fn create_slot(
     device: &wgpu::Device,
     hal_dev: &wgpu::hal::vulkan::Device,
     raw_device: &ash::Device,
     vk_device: vk::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
     get_memory_fd: unsafe extern "system" fn(
         vk::Device,
         *const vk::MemoryGetFdInfoKHR<'_>,
@@ -238,7 +289,7 @@ fn create_slot(
     ) -> vk::Result,
     width: u32,
     height: u32,
-) -> Result<Slot, String> {
+) -> Result<(Slot, bool), String> {
     let _ = vk_device;
     let mut ext_image = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -259,7 +310,8 @@ fn create_slot(
         .map_err(|e| format!("vkCreateImage 失败:{e}"))?;
 
     let req = unsafe { raw_device.get_image_memory_requirements(image) };
-    let type_index = (0..32).find(|i| req.memory_type_bits & (1 << i) != 0).unwrap_or(0);
+    let (type_index, is_vram) = select_dmabuf_memory_type(req.memory_type_bits, mem_props)
+        .ok_or("找不到兼容的 dmabuf Vulkan 内存类型")?;
     let mut export_info = vk::ExportMemoryAllocateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
@@ -333,7 +385,7 @@ fn create_slot(
     let texture = unsafe {
         device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &desc)
     };
-    Ok(Slot { fd, stride: layout.row_pitch, texture })
+    Ok((Slot { fd, stride: layout.row_pitch, texture }, is_vram))
 }
 
 fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
@@ -363,4 +415,25 @@ fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 兼容位同时包含系统内存(type 0)和 VRAM DEVICE_LOCAL(type 1)时,必须选 VRAM。
+    #[test]
+    fn select_dmabuf_memory_type_prefers_device_local() {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = 3;
+        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::empty();
+        props.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        props.memory_types[2].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        assert_eq!(select_dmabuf_memory_type(0b111, &props), Some((1, true)));
+        // 无 DEVICE_LOCAL 兼容位时回退首个兼容类型
+        assert_eq!(select_dmabuf_memory_type(0b101, &props), Some((0, false)));
+        assert_eq!(select_dmabuf_memory_type(0, &props), None);
+    }
 }

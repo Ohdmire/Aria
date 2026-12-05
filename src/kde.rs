@@ -510,19 +510,17 @@ impl ShmSink {
     /// 提交一帧并发布。返回是否发布成功。
     pub fn render(&mut self, list: &DrawList, clear: [f64; 4]) -> bool {
         if self.dmabuf.is_some() {
-            // 零拷贝:场景渲进 target → wgpu 把 target 拷进 dmabuf 图像
-            // (纯 GPU)→ 序号递增,plasmashell 直接采样。没有 CPU 像素拷贝。
-            // 不走 render_deferred:它会额外把 target 拷进回读环形缓冲
-            // (CPU 路径用的),dmabuf 模式下会把环塞满并 panic。
-            // 直接 encode + submit,再让 exporter 把 target 拷进 dmabuf 图像。
+            // 零拷贝 + 单提交流水线:把场景渲染与 dmabuf 拷贝合并进同一个
+            // CommandEncoder 一次性提交;提交后只等待上一帧完成再发布序号,
+            // 让本帧 GPU 渲染与下一帧 CPU 建帧并行。
             let enc = self.renderer.encode_scene(list, clear);
-            self.renderer.queue().submit(Some(enc.finish()));
             let Some(exp) = &mut self.dmabuf else { return false };
-            let Ok(idx) = exp.copy_frame(&self.renderer) else { return false };
             let (w, h) = exp.size();
-            let stride = exp.slot_stride(idx);
-            self.publisher.publish_dmabuf(w, h, stride);
-            return true;
+            if let Some(stride) = exp.submit_and_publish(&self.renderer, enc) {
+                self.publisher.publish_dmabuf(w, h, stride);
+                return true;
+            }
+            return false;
         }
         self.renderer.render_deferred(list, clear);
         let pending = self.renderer.pending_len();

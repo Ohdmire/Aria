@@ -1869,12 +1869,6 @@ impl WallApp {
             self.desk = (host.width.max(1), host.height.max(1));
             self.refresh_hz = win::refresh_hz(self.monitor).max(1);
             log::info!("[kde] 目标屏刷新率 {} Hz", self.refresh_hz);
-            if self.fps == 0 && self.refresh_hz > 70 {
-                log::info!(
-                    "[kde] 帧率跟随刷新率({}Hz);共享内存 + 纹理上传在 60fps 以上收益有限,可在设置里固定 60 降低 CPU/GPU 占用",
-                    self.refresh_hz
-                );
-            }
             log::info!(
                 "KDE 壁纸插件模式就绪:{}×{}(画面由 plasmashell 壁纸 item 显示)",
                 self.desk.0,
@@ -3669,23 +3663,30 @@ impl ApplicationHandler<UserEvent> for WallApp {
         #[cfg(target_os = "linux")]
         if self.kde_output && !self.window_is_debug() {
             if self.surf.is_some() {
-                // 0 = 跟随屏幕刷新率(设置项语义),否则严格按用户设定。
-                // 共享内存三缓冲 + QML 侧 4ms 轮询能跟上高刷;GPU 渲染
-                // 本身不设上限(读者只在帧号变化时拷贝,不会空转)。
-                let fps = if self.fps == 0 { self.refresh_hz.max(1) } else { self.fps };
+                // 0 = 跟随屏幕刷新率(设置项语义),否则严格按用户设定;
+                // 暂停态降频到 20fps(仍可即时响应 seek/设置微调,但不再空转占 GPU)。
+                let target_fps = if self.fps == 0 { self.refresh_hz.max(1) } else { self.fps };
+                let fps = if self.clock.playing { target_fps } else { target_fps.min(20) };
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
                 let now = Instant::now();
                 match self.frame_at {
                     Some(last) if now < last + period => {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(last + period));
                     }
-                    _ => {
-                        self.frame_at = Some(now);
+                    prev => {
+                        // 固定步进节拍:按 `last + period` 推进而非 `now`,避免每次唤醒
+                        // 抖动与帧耗时不断累积漂移导致与 KWin VSync 拍频微卡顿;
+                        // 落后超过 1 整帧时重新对齐到 `now` 防止连发追帧。
+                        let anchor = match prev {
+                            Some(last) if now.saturating_duration_since(last + period) <= period => {
+                                last + period
+                            }
+                            _ => now,
+                        };
+                        self.frame_at = Some(anchor);
                         let started = Instant::now();
                         self.on_redraw();
-                        // 帧耗时超过目标 1.5 倍 = 这一拍被 GPU 回读/上传拖住
-                        // 了(渲染线程是同步等 map 的)。节流 5s 报一次,
-                        // 免得高刷下刷屏;数值用于判断该降帧率还是查 GPU。
+                        // 帧耗时超过目标 2 倍 = 这一拍被 GPU/回读拖住;节流 5s 报一次
                         let cost = started.elapsed();
                         if cost > period.mul_f32(2.0)
                             && cost > Duration::from_millis(50)
@@ -3699,7 +3700,7 @@ impl ApplicationHandler<UserEvent> for WallApp {
                                 fps
                             );
                         }
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(now + period));
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(anchor + period));
                     }
                 }
             } else {
