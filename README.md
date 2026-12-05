@@ -71,13 +71,13 @@ cargo build --release
 
 ### Windows 安装包(`packaging/windows/build-installer.ps1`)
 
-基于 NSIS 3.x(`packaging/windows/aria.nsi`,固实 LZMA 压缩,按用户安装无需管理员权限),版本号自动从 `Cargo.toml` 读取。构建前需先安装 NSIS(`winget install NSIS.NSIS`):
+基于 NSIS 3.x(`packaging/windows/aria.nsi`),构建前需先安装 NSIS(`winget install NSIS.NSIS`):
 
 ```powershell
 # 编译 release 并打包,输出 dist\aria-<版本>-win64-setup.exe
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 
-# 仅打包,不重新执行 cargo build --release(需已存在 target\release\aria.exe)
+# 仅打包
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1 -SkipBuild
 
 # 手动指定 makensis.exe 路径
