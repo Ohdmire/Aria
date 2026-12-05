@@ -2083,7 +2083,7 @@ impl WallApp {
     /// 循环音推进:进 run 起播、区间内随参数
     /// 调整、离 run 停播。kira 声音归混音器所有,必须显式 stop。
     fn update_loops(&mut self) {
-        if self.loop_events.is_empty() {
+        if self.loop_events.is_empty() || !self.clock.playing {
             return;
         }
         let t = self.hs_time();
@@ -2092,6 +2092,21 @@ impl WallApp {
             self.stop_loops();
             return;
         }
+        // `OsuSkinConfiguration.SpinnerFrequencyModulate` (默认 true):
+        // 设为 0 时锁定原速(1.0x),不随转盘进度升调。
+        let freq_modulate = self
+            .skin
+            .as_ref()
+            .and_then(|s| {
+                osu_replay_render::skin::Skin::get_config(
+                    s,
+                    osu_replay_render::skin::SkinLookup::Generic(
+                        "SpinnerFrequencyModulate".into(),
+                    ),
+                )
+            })
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let mut active: Vec<(usize, usize)> = Vec::new();
         for (i, event) in self.loop_events.iter().enumerate() {
             if let Some(run) = event.run_at(t) {
@@ -2105,7 +2120,7 @@ impl WallApp {
                     // 参数微更新
                     let event = &self.loop_events[*i];
                     let Some(game) = self.game.as_ref() else { continue };
-                    let (rate, amp, pan_x) = event.params_at(*run, t, true, game);
+                    let (rate, amp, pan_x) = event.params_at(*run, t, freq_modulate, game);
                     let vol = self.audio.as_ref().map(|a| a.hits_volume()).unwrap_or(0.8);
                     let tween = kira::Tween::default();
                     handle.set_playback_rate(kira::PlaybackRate(rate), tween);
@@ -2133,7 +2148,7 @@ impl WallApp {
             }
             let event = &self.loop_events[i];
             let Some(game) = self.game.as_ref() else { break };
-            let (rate, amp, pan_x) = event.params_at(run, t, true, game);
+            let (rate, amp, pan_x) = event.params_at(run, t, freq_modulate, game);
             let Some(data) = self.hs_sounds.get(&(event.slot(), event.layered)) else { continue };
             let mut data = data.clone();
             // 0 帧采样(ArgonPro 滑条循环是空文件)配 loop_region 会让
