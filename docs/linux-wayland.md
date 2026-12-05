@@ -15,10 +15,10 @@ Smart Video Wallpaper Reborn 一致:安装一个 `Plasma/Wallpaper` KPackage。
 
 ```
 aria --wallpaper (wgpu 离屏渲染, 音频/时钟/控制在它手里)
-        │  每帧 GPU 拷进 dmabuf(三缓冲),序号写进 POSIX 共享内存
+        │  每帧 GPU 拷进 dmabuf(四缓冲 + 1 帧异步流水线),序号写进 POSIX 共享内存
         ▼
 plasmashell ── 壁纸 QML item
-        │  contents/ui/aria/libariaplugin.so (QQuickItem, 4ms 轮询帧号)
+        │  contents/ui/aria/libariaplugin.so (QQuickItem, VSync/定时同步帧号)
         ▼
 桌面背景(桌面图标、任务栏、窗口都在它上面)
 ```
@@ -26,8 +26,8 @@ plasmashell ── 壁纸 QML item
 - 共享内存:`/dev/shm/aria-wallpaper-<uid>.shm`(不删除,~45MB tmpfs),
   只放头部元数据 + 序号;像素在 dmabuf 里。
 - dmabuf fd 通过 `$XDG_RUNTIME_DIR/aria-wallpaper-dmabuf.sock` 交给插件。
-- 三缓冲 + 抄完核对序号:写者连续推进 3 帧才会绕回读者正在读的那块,
-  实际不可能撕裂。
+- 四缓冲 + 1 帧异步流水线:兼顾 GPU 写入、在途待发与 plasmashell 采样,
+  高刷下零写读冲突、不会撕裂。
 - 不经过合成器、不需要屏幕捕获权限;渲染进程退出后桌面保留最后一帧。
 
 ## 构建与安装
@@ -42,8 +42,9 @@ scripts/build-kde-plugin.sh --install   # 构建 libariaplugin.so 并安装插�
 cargo build --release
 ```
 
-打包(`pnpm tauri build`)会把 `kde/wallpaper/**` 作为 resources 带上,
-但 `libariaplugin.so` 需要在本机构建后才会被包含。
+Arch Linux 打包请直接运行 `packaging/arch/build-package.sh`:`PKGBUILD.in`
+会一并编译 `aria` 与 `libariaplugin.so`,并将 `kde/wallpaper` 安装到
+`/usr/share/aria/kde/wallpaper`,应用启动时会自动同步到用户目录。
 
 ## 屏与帧率
 
@@ -64,10 +65,11 @@ Windows 上壁纸进程自己拥有 WorkerW 子窗口,`present` 直接进 DWM;KD
 下壁纸只能是 plasmashell 里的 QML item,画面必须跨进程。默认走
 **dmabuf**(Linux 版的 D3D11 shared texture):
 
-1. 渲染进程在 wgpu 的 Vulkan 设备上分配 3 个可导出的线性 `VkImage`
-   (`VK_EXT_external_memory_dma_buf` + `VK_KHR_external_memory_fd`);
+1. 渲染进程在 wgpu 的 Vulkan 设备上分配 4 个可导出的线性 `VkImage`
+   (`VK_EXT_external_memory_dma_buf` + `VK_KHR_external_memory_fd`,优先
+   `DEVICE_LOCAL` 显存);
 2. 每帧用 wgpu 自己的 encoder 把场景 target 拷进 dmabuf 图像(纯 GPU),
-   等这一帧写完再递增共享内存里的序号;
+   通过 1 帧异步流水线在完成提交后递增共享内存里的序号;
 3. fd 通过 `$XDG_RUNTIME_DIR/aria-wallpaper-dmabuf.sock` 一次性交给插件
    (`SCM_RIGHTS`),之后每帧只传序号;
 4. 插件把 fd 用 EGL 导入成 GL 纹理直接采样,没有 CPU 像素拷贝、也没有
@@ -75,8 +77,9 @@ Windows 上壁纸进程自己拥有 WorkerW 子窗口,`present` 直接进 DWM;KD
 
 NVIDIA 的 EGL 只允许把 dmabuf 绑到 `GL_TEXTURE_EXTERNAL_OES`(绑
 `GL_TEXTURE_2D` 会 `GL_INVALID_OPERATION`),而 Qt 场景图只认
-`sampler2D`;所以插件多一步 **GPU blit**(external → 2D FBO,1440p 约
-1–2ms)。Mesa 等能直接绑 2D 的驱动会自动跳过这一步。
+`sampler2D`;所以插件使用双缓冲 2D 输出 FBO 做 **GPU blit**
+(external → 2D FBO,仅新帧到达时交替写入,避免覆盖 plasmashell 正在
+采样的上一帧)。Mesa 等能直接绑 2D 的驱动会自动跳过这一步。
 
 实测(2560×1440,165Hz,桌面可见):
 

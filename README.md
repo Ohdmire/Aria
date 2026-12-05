@@ -23,9 +23,19 @@ Release 下载安装 exe 即用
   或在「设置 → 路径」里手动指定 `ffmpeg` / `ffprobe`;
 
 ### Linux(Wayland / KDE Plasma 6)
+
+Arch Linux 可直接用打包脚本构建并安装本地 pacman 包(包含主程序、桌面入口与 KDE 壁纸插件):
+
+```bash
+packaging/arch/build-package.sh
+sudo pacman -U packaging/arch/aria-*.pkg.tar.zst
+```
+
+其它发行版或本地开发可直接编译运行(需要 Rust、CMake、Qt6 Quick/Qml 开发包、Vulkan 驱动):
+
 ```bash
 scripts/build-kde-plugin.sh --install   # 构建 QML 原生控件 + 安装插件包
-cargo build --release                   # 需要 Rust、Qt6/EGL/GLES 开发包、Vulkan 驱动、GTK3
+cargo build --release
 ./target/release/aria
 ```
 
@@ -51,12 +61,51 @@ cargo build --release                   # 需要 Rust、Qt6/EGL/GLES 开发包�
 
 osu! 是 Ppy Pty Ltd 的游戏;本项目与 ppy 无关 · MIT License
 
-## 从源码构建
+## 从源码构建与打包
+
+仅编译主程序:
 
 ```bash
 cargo build --release
-pnpm build:setup:all          # Windows 安装包
-# Linux:先用 scripts/build-kde-plugin.sh 构建壁纸插件,再 pnpm tauri build
+```
+
+### Windows 安装包(`packaging/windows/build-installer.ps1`)
+
+基于 NSIS 3.x(`packaging/windows/aria.nsi`,固实 LZMA 压缩,按用户安装无需管理员权限),版本号自动从 `Cargo.toml` 读取。构建前需先安装 NSIS(`winget install NSIS.NSIS`):
+
+```powershell
+# 编译 release 并打包,输出 dist\aria-<版本>-win64-setup.exe
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
+
+# 仅打包,不重新执行 cargo build --release(需已存在 target\release\aria.exe)
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1 -SkipBuild
+
+# 手动指定 makensis.exe 路径
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1 -Nsis "D:\nsis\makensis.exe"
+```
+
+### Arch Linux 安装包(`packaging/arch/build-package.sh`)
+
+从当前工作树生成源码归档,通过 `packaging/arch/PKGBUILD.in` 与 `makepkg` 一并编译主程序和 KDE Plasma 6 壁纸插件,输出 `packaging/arch/aria-<版本>-<pkgrel>-x86_64.pkg.tar.zst`(需要 `rust`、`cargo`、`git`、`cmake`、`qt6-base`、`qt6-declarative`、`pkgconf`、`makepkg`、`zstd`):
+
+```bash
+# 构建本地 pacman 包
+packaging/arch/build-package.sh
+
+# 保留 packaging/arch/build-<版本> 构建目录以便排查
+packaging/arch/build-package.sh --keep-build
+
+# 安装生成的包
+sudo pacman -U packaging/arch/aria-<版本>-*.pkg.tar.zst
+```
+
+### KDE Plasma 6 壁纸插件(`scripts/build-kde-plugin.sh`)
+
+仅构建或安装原生 QML 控件 `libariaplugin.so`(Arch:`qt6-base qt6-declarative`;Debian/Ubuntu:`qt6-base-dev qt6-declarative-dev`):
+
+```bash
+scripts/build-kde-plugin.sh             # 仅构建,产物输出到 kde/wallpaper
+scripts/build-kde-plugin.sh --install   # 构建并安装到 ~/.local/share/plasma/wallpapers/com.ohdmire.aria
 ```
 
 ## 赞助
