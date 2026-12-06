@@ -19,6 +19,18 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
+/// 特殊显示器模式标识(与 Windows 侧同名常量对齐)。
+pub const MONITOR_SPAN: &str = "span";
+pub const MONITOR_DUPLICATE: &str = "duplicate";
+
+pub fn is_span_mode(device: Option<&str>) -> bool {
+    device.map(str::trim) == Some(MONITOR_SPAN)
+}
+
+pub fn is_duplicate_mode(device: Option<&str>) -> bool {
+    device.map(str::trim) == Some(MONITOR_DUPLICATE)
+}
+
 /// 一台显示器在合成器**逻辑坐标**里的矩形(x, y, w, h)。
 /// 与 Windows 侧 [`crate::win::MonitorBounds`] 同义,子进程按它选输出。
 pub type MonitorBounds = (i32, i32, u32, u32);
@@ -124,6 +136,21 @@ pub fn pick(monitors: &[Monitor], bounds: Option<MonitorBounds>) -> Option<&Moni
     by_bounds
         .or_else(|| monitors.iter().find(|m| m.primary))
         .or_else(|| monitors.first())
+}
+
+/// 按设备名或兜底矩形解析目标输出逻辑 bounds(与 Windows 侧同名接口对齐)。
+pub fn resolve_monitor_bounds(
+    device: Option<&str>,
+    fallback: Option<MonitorBounds>,
+) -> Option<MonitorBounds> {
+    let monitors = list_monitors();
+    let dev = device
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != MONITOR_SPAN && *s != MONITOR_DUPLICATE);
+    let chosen = dev
+        .and_then(|d| monitors.iter().find(|m| m.device == d))
+        .or_else(|| pick(&monitors, fallback))?;
+    (chosen.w > 0 && chosen.h > 0).then_some((chosen.x, chosen.y, chosen.w as u32, chosen.h as u32))
 }
 
 /// 目标屏刷新率(bounds 为空/失配时取主屏)。

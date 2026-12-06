@@ -1463,6 +1463,7 @@ impl App {
             "upscale": self.settings.upscale,
             "upscale_quality": self.settings.upscale_quality,
             "monitor": monitor,
+            "monitor_device": self.settings.monitor,
         });
         let sent = child.send_raw(&cmd.to_string()).is_ok();
         if sent {
@@ -1513,13 +1514,29 @@ impl App {
         Path::new(stored).is_dir().then(|| stored.to_string())
     }
 
-    /// 目标显示器 bounds((x, y, w, h));None = 主屏。
+    /// 目标显示器 bounds((x, y, w, h));跨屏/拷贝返回 None(由子进程铺满虚拟桌面);
+    /// 未指定或设备已拔出时落到主屏。
     fn monitor_bounds(&self) -> Option<(i32, i32, u32, u32)> {
-        let dev = self.settings.monitor.as_deref()?;
-        crate::win::list_monitors()
-            .into_iter()
-            .find(|m| m.device == dev)
-            .map(|m| (m.x, m.y, m.w as u32, m.h as u32))
+        let dev = self.settings.monitor.as_deref();
+        if crate::win::is_span_mode(dev) || crate::win::is_duplicate_mode(dev) {
+            return None;
+        }
+        let mons = crate::win::list_monitors();
+        let chosen = dev
+            .and_then(|d| mons.iter().find(|m| m.device == d))
+            .or_else(|| mons.iter().find(|m| m.primary))
+            .or_else(|| mons.first())?;
+        (chosen.w > 0 && chosen.h > 0).then_some((chosen.x, chosen.y, chosen.w as u32, chosen.h as u32))
+    }
+
+    /// 实时下发目标显示器到渲染子进程(不中断当前播放)。
+    fn send_monitor(&mut self) {
+        let monitor = self.monitor_bounds();
+        self.send(json!({
+            "cmd": "set_monitor",
+            "device": self.settings.monitor,
+            "monitor": monitor,
+        }));
     }
 
     /// 记住"实际在放的那首"(谱面集 + 难度),播放条据此显示,不受曲库预览影响。
@@ -1934,6 +1951,7 @@ impl App {
         for c in cmds {
             self.send(c);
         }
+        self.send_monitor();
     }
 
     /// 把设置里可热更新的项重新下发(恢复默认后用)。
@@ -1974,6 +1992,7 @@ impl App {
         for c in cmds {
             self.send(c);
         }
+        self.send_monitor();
     }
 
     fn save_queue(&mut self) {
@@ -2451,13 +2470,14 @@ impl App {
                 }));
             }
             "monitor" => {
+                self.monitors = monitor_choices();
                 let mut opts: Vec<Option<String>> = vec![None];
                 opts.extend(self.monitors.iter().map(|(_, d)| Some(d.clone())));
+                opts.push(Some(crate::win::MONITOR_SPAN.to_string()));
+                opts.push(Some(crate::win::MONITOR_DUPLICATE.to_string()));
                 let cur = opts.iter().position(|v| v == &self.settings.monitor).unwrap_or(0);
                 self.settings.monitor = opts[(cur + 1) % opts.len()].clone();
-                if !self.queue.is_empty() {
-                    self.play_index(self.pos.min(self.queue.len() - 1));
-                }
+                self.send_monitor();
             }
             "audio_device" => {
                 let mut opts: Vec<Option<String>> = vec![None];
@@ -4068,6 +4088,9 @@ impl App {
                         this.open_menu = if this.open_menu == Some(kind) {
                             None
                         } else {
+                            if kind == DropKind::Monitor {
+                                this.monitors = monitor_choices();
+                            }
                             Some(kind)
                         };
                         cx.notify();
@@ -4147,9 +4170,7 @@ impl App {
             }
             DropKind::Monitor => {
                 self.settings.monitor = if value.is_empty() { None } else { Some(value) };
-                if !self.queue.is_empty() {
-                    self.play_index(self.pos.min(self.queue.len().saturating_sub(1)));
-                }
+                self.send_monitor();
             }
             DropKind::AudioDevice => {
                 self.settings.audio_device = if value.is_empty() { None } else { Some(value) };
@@ -6102,6 +6123,14 @@ impl App {
         collections.extend(self.collections.iter().map(|c| (c.clone(), c.clone())));
         let mut monitors = vec![("".to_string(), crate::t!("settings.monitor_primary").to_string())];
         monitors.extend(self.monitors.iter().map(|(l, d)| (d.clone(), l.clone())));
+        monitors.push((
+            crate::win::MONITOR_SPAN.to_string(),
+            crate::t!("settings.monitor_span").to_string(),
+        ));
+        monitors.push((
+            crate::win::MONITOR_DUPLICATE.to_string(),
+            crate::t!("settings.monitor_duplicate").to_string(),
+        ));
         let mut audio = vec![("".to_string(), crate::t!("settings.device_default").to_string())];
         audio.extend(self.audio_devs.iter().map(|(id, name)| (id.clone(), name.clone())));
         let mut skins = vec![("".to_string(), crate::t!("settings.skin_argon").to_string())];

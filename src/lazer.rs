@@ -831,6 +831,7 @@ Sprite,Background,Centre,\"SB\\Flashy.jpg\",320,240
             upscale: "off".into(),
             upscale_quality: "m".into(),
             monitor: None,
+            monitor_device: None,
         };
         println!("SMOKE {}", serde_json::to_string(&cmd).unwrap());
     }

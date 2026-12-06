@@ -84,10 +84,14 @@ pub enum Command {
             /// 超分模式(off / fsr / anime4k):视频帧与 BG(载入期)。
             #[serde(default = "default_upscale")]
             upscale: String,
-            /// 目标显示器 bounds [x,y,w,h](虚拟屏绝对坐标;缺省 = 铺满
-            /// 桌面层)。窗口创建时生效。
+            /// 目标显示器 bounds [x,y,w,h](虚拟屏绝对坐标;缺省 = 主屏)。
             #[serde(default)]
             monitor: Option<Vec<i32>>,
+            /// 目标显示器设备名(Windows `\\.\DISPLAY2` / Wayland `DP-1`;
+            /// 缺省 = 主屏)。子进程在自身 Per-Monitor V2 坐标系下按它
+            /// 实时解析 bounds,避免跨进程 DPI 偏差与热插拔漂移。
+            #[serde(default)]
+            monitor_device: Option<String>,
             /// Anime4K 质量档(s/m/l/vl/ul,缺省 m)。
             #[serde(default = "default_quality")]
             upscale_quality: String,
@@ -170,6 +174,15 @@ pub enum Command {
     /// 暂停播放(壁纸保留)/ fs_sleep 全屏时暂停并释放壁纸 / off 播放器
     /// 模式。切换**无缝**:不重载曲目,仅拆/建会话与暂停/恢复播放。
     SetRenderMode { mode: String },
+    /// 运行期切换壁纸目标显示器(不重启曲目、不打断音乐):
+    /// `device` = 设备名(Windows `\\.\DISPLAY2` / Wayland `DP-1`;None = 主屏);
+    /// `monitor` = 备用虚拟屏矩形 `[x, y, w, h]`。
+    SetMonitor {
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        monitor: Option<Vec<i32>>,
+    },
     /// 调试窗口模式(不挂桌面层,常规带边框窗口播放;排障用)。切换时
     /// 销毁当前窗口按新形态重建并重载当前曲目;未加载时仅记录,下次
     /// 加载生效。--preview 启动参数优先,运行期不可关闭。

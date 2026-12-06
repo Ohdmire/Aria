@@ -31,14 +31,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-    MONITORINFOEXW, MapWindowPoints,
+    InvalidateRect, MONITORINFOEXW, MapWindowPoints,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EnumWindows, FindWindowExW,
     FindWindowW, GA_PARENT, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, RegisterClassExW, WNDCLASSEXW,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
     CallWindowProcW, GetAncestor,
-    GetDesktopWindow, GetParent,
+    GetDesktopWindow, GetParent, GetWindowRect,
     GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_WNDPROC, HWND_BOTTOM, IsIconic,
     IsWindow,
     IsWindowVisible, LWA_ALPHA, MONITORINFOF_PRIMARY, SIZE_MINIMIZED, SMTO_NORMAL, SWP_FRAMECHANGED,
@@ -231,20 +231,60 @@ unsafe fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// 当前显示器的刷新率(Hz,读不到按 60)。
+/// 当前主显示器的刷新率(Hz,读不到按 60)。
 pub fn monitor_refresh_hz() -> u32 {
+    monitor_refresh_hz_for(None)
+}
+
+/// 特殊显示器模式标识(存入 settings.monitor / IPC monitor_device):
+/// - `None` / 空串:默认(主屏)
+/// - `MONITOR_SPAN`:跨屏(单画布铺满整个虚拟桌面)
+/// - `MONITOR_DUPLICATE`:拷贝(所有显示器同时各自渲染完整画面)
+pub const MONITOR_SPAN: &str = "span";
+pub const MONITOR_DUPLICATE: &str = "duplicate";
+
+pub fn is_span_mode(device: Option<&str>) -> bool {
+    device.map(str::trim) == Some(MONITOR_SPAN)
+}
+
+pub fn is_duplicate_mode(device: Option<&str>) -> bool {
+    device.map(str::trim) == Some(MONITOR_DUPLICATE)
+}
+
+/// 指定显示器(如 `\\.\DISPLAY2`;None = 主屏;跨屏/拷贝 = 所有在线显示器最高刷新率)
+/// 的刷新率(Hz,读不到按 60)。
+pub fn monitor_refresh_hz_for(device: Option<&str>) -> u32 {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    unsafe {
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
-            (dm.dmDisplayFrequency as u32).max(1)
-        } else {
-            60
+    let query = |dev: Option<&str>| -> Option<u32> {
+        unsafe {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = match dev {
+                Some(d) if !d.is_empty() => {
+                    let wide: Vec<u16> = d.encode_utf16().chain(std::iter::once(0)).collect();
+                    EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                        .as_bool()
+                }
+                _ => EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool(),
+            };
+            ok.then_some((dm.dmDisplayFrequency as u32).max(1))
+        }
+    };
+    if is_span_mode(device) || is_duplicate_mode(device) {
+        let max_hz = list_monitors()
+            .into_iter()
+            .filter_map(|m| query(Some(&m.device)))
+            .max();
+        return max_hz.or_else(|| query(None)).unwrap_or(60);
+    }
+    if let Some(dev) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hz) = query(Some(dev)) {
+            return hz;
         }
     }
+    query(None).unwrap_or(60)
 }
 
 // ---------- 桌面遮挡检测(遮挡时不渲染画面) ----------
@@ -580,9 +620,135 @@ pub fn keep_workerw_under(child: HWND) {
 
 static LAST_WORKERW_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 目标显示器 bounds(虚拟屏绝对坐标 x/y/w/h):None = 铺满宿主客户区
-/// (旧行为,双屏下即"span"效果)。
+/// 目标显示器 bounds(虚拟屏绝对坐标 x/y/w/h):
+/// - `Some((x, y, w, h))`:贴合该显示器的矩形(含默认主屏);
+/// - `None`:铺满整个宿主客户区(跨屏 / 拷贝模式)。
 pub type MonitorBounds = (i32, i32, u32, u32);
+
+/// 从显示器列表中按设备名或兜底矩形解析目标显示器物理 bounds:
+/// - `span` / `duplicate` → 返回 `None`(让窗口铺满整个虚拟桌面);
+/// - 指定 `device` 且在线 → 返回该显示器的实时 bounds;
+/// - 指定 `device` 但已拔出 → 回落主屏(或首屏);
+/// - 未指定 `device` 且有显式 `fallback` → 使用 `fallback`(兼容仅传 bounds 的调用方);
+/// - 两者皆空(`"默认"`) → 返回主屏(或首屏),绝不误跨屏。
+pub fn pick_monitor_bounds(
+    monitors: &[Monitor],
+    device: Option<&str>,
+    fallback: Option<MonitorBounds>,
+) -> Option<MonitorBounds> {
+    if is_span_mode(device) || is_duplicate_mode(device) {
+        return None;
+    }
+    let to_bounds = |m: &Monitor| -> Option<MonitorBounds> {
+        (m.w > 0 && m.h > 0).then_some((m.x, m.y, m.w as u32, m.h as u32))
+    };
+    let dev = device.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(dev) = dev {
+        if let Some(b) = monitors.iter().find(|m| m.device == dev).and_then(to_bounds) {
+            return Some(b);
+        }
+        return monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())
+            .and_then(to_bounds)
+            .or(fallback);
+    }
+    if let Some(b) = fallback {
+        return Some(b);
+    }
+    monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())
+        .and_then(to_bounds)
+}
+
+/// 实时解析目标显示器物理 bounds(与当前进程 Per-Monitor V2 坐标系一致)。
+/// 跨屏 / 拷贝模式返回 `None`(由 `target_rect_in_parent` 铺满父客户区)。
+pub fn resolve_monitor_bounds(
+    device: Option<&str>,
+    fallback: Option<MonitorBounds>,
+) -> Option<MonitorBounds> {
+    if is_span_mode(device) || is_duplicate_mode(device) {
+        return None;
+    }
+    let mons = list_monitors();
+    pick_monitor_bounds(&mons, device, fallback)
+}
+
+/// 将目标 bounds 换算为父窗口(`Progman` / `WorkerW`)客户区相对坐标
+/// `(px, py, w, h)`。`bounds = None` 表示铺满父客户区(跨屏 / 拷贝)。
+pub fn target_rect_in_parent(parent: HWND, bounds: Option<MonitorBounds>) -> (i32, i32, u32, u32) {
+    unsafe {
+        match bounds {
+            Some((x, y, w, h)) if w > 0 && h > 0 => {
+                let mut pt = [windows::Win32::Foundation::POINT { x, y }];
+                MapWindowPoints(None, Some(parent), &mut pt);
+                (pt[0].x, pt[0].y, w, h)
+            }
+            _ => {
+                let (w, h) = client_size(parent);
+                (0, 0, w, h)
+            }
+        }
+    }
+}
+
+/// 枚举所有在线显示器在父窗口(`Progman` / `WorkerW`)客户区坐标系中的矩形
+/// `[(px, py, w, h), ...]`(拷贝模式多屏同时渲染用)。
+pub fn monitor_rects_in_parent(parent: HWND) -> Vec<(i32, i32, u32, u32)> {
+    let mons = list_monitors();
+    unsafe {
+        let mut out = Vec::with_capacity(mons.len());
+        for m in mons {
+            if m.w <= 0 || m.h <= 0 {
+                continue;
+            }
+            let mut pt = [windows::Win32::Foundation::POINT { x: m.x, y: m.y }];
+            MapWindowPoints(None, Some(parent), &mut pt);
+            out.push((pt[0].x, pt[0].y, m.w as u32, m.h as u32));
+        }
+        if out.is_empty() {
+            let (w, h) = client_size(parent);
+            if w > 0 && h > 0 {
+                out.push((0, 0, w, h));
+            }
+        }
+        out
+    }
+}
+
+/// 虚拟桌面(Progman 客户区)物理尺寸,用于跨屏/拷贝模式建窗初始尺寸。
+pub fn virtual_desktop_size() -> Option<(u32, u32)> {
+    unsafe {
+        let progman = find_progman();
+        if progman.is_invalid() {
+            return None;
+        }
+        let (w, h) = client_size(progman);
+        (w > 0 && h > 0).then_some((w, h))
+    }
+}
+
+/// 读取子窗口当前在父窗口客户区坐标系中的位置与尺寸 `(px, py, w, h)`。
+pub fn child_rect_in_parent(child: HWND, parent: HWND) -> Option<(i32, i32, u32, u32)> {
+    unsafe {
+        let mut rc = RECT::default();
+        GetWindowRect(child, &mut rc).ok()?;
+        let mut pt = [windows::Win32::Foundation::POINT {
+            x: rc.left,
+            y: rc.top,
+        }];
+        MapWindowPoints(None, Some(parent), &mut pt);
+        Some((
+            pt[0].x,
+            pt[0].y,
+            (rc.right - rc.left).max(0) as u32,
+            (rc.bottom - rc.top).max(0) as u32,
+        ))
+    }
+}
 
 /// 找 Progman。Win11 26xxx 实测仅按**类名** FindWindowW 可能被新加的
 /// 匹配限制挡掉(类名+标题一起给才行),故先带标题找,再 EnumWindows
@@ -976,9 +1142,13 @@ fn attach_impl(child: HWND, bounds: Option<MonitorBounds>, screen_place: bool) -
             log::info!("[attach] raised desktop 无壁纸 WorkerW,已请求 shell 生成");
         }
         // 重定父前先按屏幕绝对坐标就位(SetParent 保留视觉位置,挂靠后
-        // 再按换算出的父相对坐标精确定位)。已经挂上之后再调用时跳过:
-        // 子窗口的 SetWindowPos 坐标是父客户区坐标,屏幕坐标会把它挪飞。
-        if screen_place {
+        // 再按换算出的父相对坐标精确定位)。已经挂上(含创建时直接
+        // with_parent_window(Progman))之后跳过:子窗口的 SetWindowPos
+        // 坐标是父客户区坐标,屏幕坐标会把它挪飞。
+        let already_child = !progman.is_invalid()
+            && (GetAncestor(child, GA_PARENT) == progman
+                || GetParent(child).unwrap_or_default() == progman);
+        if screen_place && !already_child {
             if let Some((x, y, w, h)) = bounds {
                 let _ = SetWindowPos(
                     child,
@@ -1070,23 +1240,11 @@ unsafe fn attach_once(child: HWND, bounds: Option<MonitorBounds>) -> WallpaperHo
             parent = ww;
             log::warn!("[attach] Progman 拒绝挂载,已回退挂壁纸 WorkerW {ww:?}");
         }
-        let (w, h) = match bounds {
-            Some(b) => (b.2, b.3),
-            None => client_size(parent),
-        };
+        let (px, py, w, h) = target_rect_in_parent(parent, bounds);
         if w > 0 && h > 0 {
             // 挂 Progman 时:insertAfter = DefView,紧贴图标层之下;
             // 回退挂 WorkerW 时:DefView 不是兄弟窗口(它是 WorkerW
             // 的兄弟),置顶即可 —— WorkerW 自身已在 DefView 之下。
-            // 坐标 = 目标屏在父客户区的映射(bounds 时)或 (0,0) 铺满
-            let (px, py) = match bounds {
-                Some((x, y, _, _)) => {
-                    let mut pt = [windows::Win32::Foundation::POINT { x, y }];
-                    MapWindowPoints(None, Some(parent), &mut pt);
-                    (pt[0].x, pt[0].y)
-                }
-                None => (0, 0),
-            };
             let insert_after = if parent == progman {
                 Some(defview)
             } else {
@@ -1191,19 +1349,8 @@ unsafe fn attach_once(child: HWND, bounds: Option<MonitorBounds>) -> WallpaperHo
         log::warn!("[attach] 本轮挂 WorkerW/Progman 被拒,交由外层重试");
         return WallpaperHost::invalid();
     }
-    let (w, h) = match bounds {
-        Some(b) => (b.2, b.3),
-        None => client_size(parent),
-    };
+    let (px, py, w, h) = target_rect_in_parent(parent, bounds);
     if w > 0 && h > 0 {
-        let (px, py) = match bounds {
-            Some((x, y, _, _)) => {
-                let mut pt = [windows::Win32::Foundation::POINT { x, y }];
-                MapWindowPoints(None, Some(parent), &mut pt);
-                (pt[0].x, pt[0].y)
-            }
-            None => (0, 0),
-        };
         let _ = SetWindowPos(
             child,
             Some(HWND_BOTTOM),
@@ -1229,23 +1376,14 @@ unsafe fn attach_once(child: HWND, bounds: Option<MonitorBounds>) -> WallpaperHo
     host
 }
 
-/// 子窗口铺满宿主客户区(或指定显示器 bounds),保持既有 z 序
-/// (分辨率轮询跟随尺寸用)。
+/// 子窗口贴合指定显示器 bounds(缺省落到主屏),保持既有 z 序与分层样式
+/// (运行期切换显示器 / 分辨率与拓扑轮询跟随用)。
+/// 不传 `SWP_FRAMECHANGED`:避免 winit 收到框架变化后重写 EXSTYLE 清掉
+/// `WS_EX_LAYERED` 导致 raised desktop 上画面隐身。
 pub fn fill_parent(child: HWND, parent: HWND, bounds: Option<MonitorBounds>) -> (u32, u32) {
     unsafe {
-        let (w, h) = match bounds {
-            Some(b) => (b.2, b.3),
-            None => client_size(parent),
-        };
+        let (px, py, w, h) = target_rect_in_parent(parent, bounds);
         if w > 0 && h > 0 {
-            let (px, py) = match bounds {
-                Some((x, y, _, _)) => {
-                    let mut pt = [windows::Win32::Foundation::POINT { x, y }];
-                    MapWindowPoints(None, Some(parent), &mut pt);
-                    (pt[0].x, pt[0].y)
-                }
-                None => (0, 0),
-            };
             let _ = SetWindowPos(
                 child,
                 None,
@@ -1253,10 +1391,32 @@ pub fn fill_parent(child: HWND, parent: HWND, bounds: Option<MonitorBounds>) -> 
                 py,
                 w as i32,
                 h as i32,
-                SWP_NOZORDER | SWP_FRAMECHANGED,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let raised =
+                (GetWindowLongPtrW(parent, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+            if raised {
+                if (GetWindowLongPtrW(child, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) == 0 {
+                    ensure_layered(child);
+                }
+                keep_workerw_under(child);
+            }
+            let _ = InvalidateRect(Some(parent), None, true);
+            log::info!(
+                "[attach] 壁纸窗口定位: parent={:?} pos=({px},{py}) size={w}×{h} bounds={bounds:?}",
+                parent.0
             );
         }
         (w, h)
+    }
+}
+
+/// 通知父窗口(`Progman` / `WorkerW`)重绘暴露出的桌面区域(避免旧显示器残影)。
+pub fn refresh_parent(parent: HWND) {
+    unsafe {
+        if !parent.is_invalid() && IsWindow(Some(parent)).as_bool() {
+            let _ = InvalidateRect(Some(parent), None, true);
+        }
     }
 }
 
@@ -1279,5 +1439,91 @@ impl LogUnwrap for windows::core::Result<()> {
         if let Err(e) = self {
             log::warn!("SetLayeredWindowAttributes: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    fn mon(device: &str, x: i32, y: i32, w: i32, h: i32, primary: bool) -> Monitor {
+        Monitor {
+            device: device.into(),
+            model: device.into(),
+            x,
+            y,
+            w,
+            h,
+            primary,
+        }
+    }
+
+    #[test]
+    fn default_none_picks_primary_monitor_not_virtual_span() {
+        let mons = vec![
+            mon(r"\\.\DISPLAY2", -1920, 0, 1920, 1080, false),
+            mon(r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+        ];
+        assert_eq!(
+            pick_monitor_bounds(&mons, None, None),
+            Some((0, 0, 2560, 1440)),
+            "未指定显示器时必须落到主屏,不能返回 None 导致跨屏居中"
+        );
+    }
+
+    #[test]
+    fn device_name_picks_live_bounds_including_negative_origin() {
+        let mons = vec![
+            mon(r"\\.\DISPLAY2", -1920, 0, 1920, 1080, false),
+            mon(r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+        ];
+        assert_eq!(
+            pick_monitor_bounds(&mons, Some(r"\\.\DISPLAY2"), Some((999, 999, 800, 600))),
+            Some((-1920, 0, 1920, 1080)),
+            "指定在线设备名时优先用实时 bounds"
+        );
+    }
+
+    #[test]
+    fn disconnected_device_falls_back_to_primary() {
+        let mons = vec![
+            mon(r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+        ];
+        assert_eq!(
+            pick_monitor_bounds(&mons, Some(r"\\.\DISPLAY3"), Some((2560, 0, 1920, 1080))),
+            Some((0, 0, 2560, 1440)),
+            "目标显示器已拔出时回落到主屏"
+        );
+    }
+
+    #[test]
+    fn explicit_fallback_without_device_is_respected() {
+        let mons = vec![
+            mon(r"\\.\DISPLAY2", 2560, 0, 1920, 1080, false),
+            mon(r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+        ];
+        assert_eq!(
+            pick_monitor_bounds(&mons, None, Some((2560, 0, 1920, 1080))),
+            Some((2560, 0, 1920, 1080)),
+            "兼容只传 bounds 不传 device 的调用方"
+        );
+    }
+
+    #[test]
+    fn span_and_duplicate_modes_resolve_to_virtual_desktop() {
+        let mons = vec![
+            mon(r"\\.\DISPLAY2", -1920, 0, 1920, 1080, false),
+            mon(r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+        ];
+        assert_eq!(
+            pick_monitor_bounds(&mons, Some(MONITOR_SPAN), Some((0, 0, 2560, 1440))),
+            None,
+            "跨屏模式必须返回 None 以铺满整个虚拟桌面"
+        );
+        assert_eq!(
+            pick_monitor_bounds(&mons, Some(MONITOR_DUPLICATE), Some((0, 0, 2560, 1440))),
+            None,
+            "拷贝模式窗口必须铺满整个虚拟桌面"
+        );
     }
 }

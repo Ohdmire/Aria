@@ -58,14 +58,364 @@ fn scene_max_long() -> u32 {
         .unwrap_or(SCENE_MAX_LONG)
 }
 
+const DUPLICATE_BLIT_SHADER: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    var out: VsOut;
+    let p = quad[vi];
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(tex, samp, in.uv, 0.0);
+}
+"#;
+
+/// 计算单个显示器区域 `(px, py, mw, mh)` 内按 `src_aspect` 等比居中(letterbox)
+/// 后的视口 `(vx, vy, vw, vh)`,并钳位在交换链 `[0..surf_w, 0..surf_h]` 内
+/// (wgpu `set_viewport` 越界会直接 panic)。
+fn letterbox_viewport(
+    mon: (i32, i32, u32, u32),
+    src_aspect: f32,
+    surf_w: u32,
+    surf_h: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (px, py, mw, mh) = mon;
+    if mw == 0 || mh == 0 || surf_w == 0 || surf_h == 0 || src_aspect <= 0.0 {
+        return None;
+    }
+    let mw_f = mw as f32;
+    let mh_f = mh as f32;
+    let dst_aspect = mw_f / mh_f;
+    let (vw, vh) = if src_aspect > dst_aspect {
+        (mw_f, mw_f / src_aspect)
+    } else {
+        (mh_f * src_aspect, mh_f)
+    };
+    let vx = px as f32 + (mw_f - vw) * 0.5;
+    let vy = py as f32 + (mh_f - vh) * 0.5;
+    let sw = surf_w as f32;
+    let sh = surf_h as f32;
+    let x0 = vx.clamp(0.0, sw);
+    let y0 = vy.clamp(0.0, sh);
+    let x1 = (vx + vw).clamp(0.0, sw);
+    let y1 = (vy + vh).clamp(0.0, sh);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    (cw >= 1.0 && ch >= 1.0).then_some((x0, y0, cw, ch))
+}
+
+/// 多屏拷贝渲染器:每帧仅渲染一次 16:9 场景(含故事板/视频),再在同一个
+/// 虚拟桌面交换链的 RenderPass 里按每个显示器的客户区矩形独立 letterbox blit。
+/// 单 HWND + 单 SwapChain,避免多 SwapChain VSync 双重阻塞和 z 序竞争。
+struct DuplicateSurfaceRenderer {
+    renderer: osu_replay_render::render::Renderer,
+    _instance: wgpu::Instance,
+    surface: Option<wgpu::Surface<'static>>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bind: wgpu::BindGroup,
+    surface_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    surface_size: (u32, u32),
+    scene_size: (u32, u32),
+    monitors: Vec<(i32, i32, u32, u32)>,
+    inflight: Option<wgpu::SubmissionIndex>,
+}
+
+impl DuplicateSurfaceRenderer {
+    fn new(
+        width: u32,
+        height: u32,
+        atlas: &Atlas,
+        raw_display: raw_window_handle::RawDisplayHandle,
+        raw_window: raw_window_handle::RawWindowHandle,
+        monitors: Vec<(i32, i32, u32, u32)>,
+    ) -> Result<Self, String> {
+        let mut descriptor = wgpu::InstanceDescriptor::default();
+        descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
+        let instance = wgpu::Instance::new(&descriptor);
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: raw_display,
+                raw_window_handle: raw_window,
+            })
+        }
+        .map_err(|e| format!("create duplicate surface: {e:?}"))?;
+        let adapter = osu_replay_render::render::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            },
+        ))
+        .map_err(|e| format!("没有支持该窗口的 GPU 适配器({e})"))?;
+
+        let renderer = osu_replay_render::render::Renderer::from_adapter_with_readback(
+            adapter, width, height, atlas, false,
+        );
+        let device = renderer.device().clone();
+        let queue = renderer.queue().clone();
+        let caps = surface.get_capabilities(renderer.adapter());
+        let surface_format = if caps.formats.iter().any(|f| *f == wgpu::TextureFormat::Bgra8Unorm) {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else if let Some(f) = caps.formats.iter().find(|f| !f.is_srgb()) {
+            *f
+        } else {
+            caps.formats
+                .first()
+                .copied()
+                .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
+        };
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Inherit);
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("duplicate blit shader"),
+            source: wgpu::ShaderSource::Wgsl(DUPLICATE_BLIT_SHADER.into()),
+        });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("duplicate blit tex layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("duplicate blit layout"),
+            bind_group_layouts: &[&tex_layout],
+            push_constant_ranges: &[],
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("duplicate blit pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let target_view = renderer.target_view();
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("duplicate blit sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("duplicate blit bind"),
+            layout: &tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        Ok(Self {
+            renderer,
+            _instance: instance,
+            surface: Some(surface),
+            device,
+            queue,
+            blit_pipeline,
+            blit_bind,
+            surface_format,
+            alpha_mode,
+            surface_size: (0, 0),
+            scene_size: (width, height),
+            monitors,
+            inflight: None,
+        })
+    }
+
+    fn scene_size(&self) -> (u32, u32) {
+        self.scene_size
+    }
+
+    fn detach_surface(&mut self) {
+        if let Some(index) = self.inflight.take() {
+            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+        }
+        self.surface = None;
+        self.surface_size = (0, 0);
+    }
+
+    fn set_atlas(&mut self, atlas: &Atlas) {
+        self.renderer.set_atlas(atlas);
+    }
+
+    fn set_viewports(&mut self, monitors: Vec<(i32, i32, u32, u32)>) {
+        self.monitors = monitors;
+    }
+
+    fn viewports(&self) -> &[(i32, i32, u32, u32)] {
+        &self.monitors
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let width = width.min(max_dim);
+        let height = height.min(max_dim);
+        if self.surface_size == (width, height) {
+            return;
+        }
+        self.surface_size = (width, height);
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(surface) = &self.surface {
+            surface.configure(
+                &self.device,
+                &wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: self.surface_format,
+                    width,
+                    height,
+                    present_mode: wgpu::PresentMode::Fifo,
+                    alpha_mode: self.alpha_mode,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 1,
+                },
+            );
+        }
+    }
+
+    fn render(&mut self, list: &DrawList, clear: [f64; 4]) -> bool {
+        let (w, h) = self.surface_size;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let frame = match surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface_size = (0, 0);
+                self.resize(w, h);
+                return false;
+            }
+            Err(_) => return false,
+        };
+        if let Some(index) = self.inflight.take() {
+            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+        }
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self.renderer.encode_scene(list, clear);
+        let src_aspect = self.scene_size.0 as f32 / self.scene_size.1.max(1) as f32;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("duplicate blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear[0],
+                            g: clear[1],
+                            b: clear[2],
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &self.blit_bind, &[]);
+            if self.monitors.is_empty() {
+                if let Some((vx, vy, vw, vh)) = letterbox_viewport((0, 0, w, h), src_aspect, w, h) {
+                    pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                    pass.draw(0..6, 0..1);
+                }
+            } else {
+                for &mon in &self.monitors {
+                    if let Some((vx, vy, vw, vh)) = letterbox_viewport(mon, src_aspect, w, h) {
+                        pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                        pass.draw(0..6, 0..1);
+                    }
+                }
+            }
+        }
+        self.inflight = Some(self.queue.submit(Some(encoder.finish())));
+        frame.present();
+        true
+    }
+}
+
 /// 渲染输出端。
 ///
-/// - `Window`:wgpu surface 直接呈现到窗口(Win32 WorkerW / 调试窗口);
+/// - `Window`:wgpu surface 直接呈现到窗口(单屏 / 跨屏 / 调试窗口);
+/// - `Duplicate`:单次场景渲染 → 多显示器同时各自 letterbox 输出(拷贝模式);
 /// - `Shm`:Linux KDE 壁纸插件模式 —— 场景离屏渲染,帧写进共享内存,
 ///   由 plasmashell 桌面 containment 里的 QML 控件显示(图标在它上面,
 ///   不会被盖住)。
 enum Sink {
     Window(SurfaceRenderer),
+    Duplicate(DuplicateSurfaceRenderer),
     #[cfg(target_os = "linux")]
     Shm(crate::kde::ShmSink),
 }
@@ -83,22 +433,62 @@ impl Sink {
                     .map(Sink::Window)
                     .map_err(|e| format!("初始化渲染失败: {e}"))
             }
+            Target::Duplicate { raw_display, raw_window, monitors } => {
+                DuplicateSurfaceRenderer::new(
+                    width,
+                    height,
+                    atlas,
+                    raw_display,
+                    raw_window,
+                    monitors,
+                )
+                .map(Sink::Duplicate)
+                .map_err(|e| format!("初始化多屏拷贝渲染失败: {e}"))
+            }
             #[cfg(target_os = "linux")]
             Target::Shm => crate::kde::ShmSink::new(width, height, atlas).map(Sink::Shm),
+        }
+    }
+
+    fn is_duplicate(&self) -> bool {
+        matches!(self, Sink::Duplicate(_))
+    }
+
+    fn set_viewports(&mut self, monitors: Vec<(i32, i32, u32, u32)>) {
+        if let Sink::Duplicate(s) = self {
+            s.set_viewports(monitors);
+        }
+    }
+
+    fn viewports(&self) -> Option<&[(i32, i32, u32, u32)]> {
+        match self {
+            Sink::Duplicate(s) => Some(s.viewports()),
+            _ => None,
         }
     }
 
     fn scene_size(&self) -> (u32, u32) {
         match self {
             Sink::Window(s) => s.scene_size(),
+            Sink::Duplicate(s) => s.scene_size(),
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.scene_size(),
+        }
+    }
+
+    fn detach_surface(&mut self) {
+        match self {
+            Sink::Window(s) => s.detach_surface(),
+            Sink::Duplicate(s) => s.detach_surface(),
+            #[cfg(target_os = "linux")]
+            Sink::Shm(_) => {}
         }
     }
 
     fn set_atlas(&mut self, atlas: &Atlas) {
         match self {
             Sink::Window(s) => s.set_atlas(atlas),
+            Sink::Duplicate(s) => s.set_atlas(atlas),
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.set_atlas(atlas),
         }
@@ -107,6 +497,7 @@ impl Sink {
     fn resize(&mut self, width: u32, height: u32) {
         match self {
             Sink::Window(s) => s.resize(width, height),
+            Sink::Duplicate(s) => s.resize(width, height),
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.resize(width, height),
         }
@@ -115,6 +506,7 @@ impl Sink {
     fn device(&self) -> &wgpu::Device {
         match self {
             Sink::Window(s) => s.device(),
+            Sink::Duplicate(s) => &s.device,
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.device(),
         }
@@ -123,6 +515,7 @@ impl Sink {
     fn queue(&self) -> &wgpu::Queue {
         match self {
             Sink::Window(s) => s.queue(),
+            Sink::Duplicate(s) => &s.queue,
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.queue(),
         }
@@ -131,6 +524,7 @@ impl Sink {
     fn renderer_mut(&mut self) -> &mut osu_replay_render::render::Renderer {
         match self {
             Sink::Window(s) => s.renderer_mut(),
+            Sink::Duplicate(s) => &mut s.renderer,
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.renderer_mut(),
         }
@@ -139,17 +533,23 @@ impl Sink {
     fn render(&mut self, list: &DrawList, clear: [f64; 4]) -> bool {
         match self {
             Sink::Window(s) => s.render(list, clear),
+            Sink::Duplicate(s) => s.render(list, clear),
             #[cfg(target_os = "linux")]
             Sink::Shm(s) => s.render(list, clear),
         }
     }
 }
 
-/// 渲染目标:窗口原始句柄,或 KDE 共享内存。
+/// 渲染目标:窗口原始句柄(单屏/跨屏或拷贝多屏),或 KDE 共享内存。
 enum Target {
     Window {
         raw_display: raw_window_handle::RawDisplayHandle,
         raw_window: raw_window_handle::RawWindowHandle,
+    },
+    Duplicate {
+        raw_display: raw_window_handle::RawDisplayHandle,
+        raw_window: raw_window_handle::RawWindowHandle,
+        monitors: Vec<(i32, i32, u32, u32)>,
     },
     #[cfg(target_os = "linux")]
     Shm,
@@ -639,7 +1039,36 @@ impl Clock {
 
 #[cfg(test)]
 mod preview_args_tests {
-    use super::parse_preview_from;
+    use super::{letterbox_viewport, parse_preview_from};
+
+    #[test]
+    fn duplicate_letterbox_viewports_fit_mixed_monitors() {
+        let a = 16.0 / 9.0;
+        // 2560×1440 + 1920×1080 并排(交换链 4480×1440)
+        assert_eq!(
+            letterbox_viewport((0, 0, 2560, 1440), a, 4480, 1440),
+            Some((0.0, 0.0, 2560.0, 1440.0))
+        );
+        assert_eq!(
+            letterbox_viewport((2560, 0, 1920, 1080), a, 4480, 1440),
+            Some((2560.0, 0.0, 1920.0, 1080.0))
+        );
+        // 竖屏 1080×1920(垂直居中 letterbox)
+        let (vx, vy, vw, vh) = letterbox_viewport((2560, 0, 1080, 1920), a, 3640, 1920).unwrap();
+        assert!((vx - 2560.0).abs() < 0.01);
+        assert!((vw - 1080.0).abs() < 0.01);
+        assert!((vh - 607.5).abs() < 0.01);
+        assert!((vy - 656.25).abs() < 0.01);
+        // 21:9 带鱼屏 3440×1440(水平居中 pillarbox)
+        let (vx, vy, vw, vh) = letterbox_viewport((0, 0, 3440, 1440), a, 3440, 1440).unwrap();
+        assert!((vx - 440.0).abs() < 0.01);
+        assert!((vy - 0.0).abs() < 0.01);
+        assert!((vw - 2560.0).abs() < 0.01);
+        assert!((vh - 1440.0).abs() < 0.01);
+        // 越界安全钳位(绝不让 wgpu set_viewport panic)
+        let (vx, vy, vw, vh) = letterbox_viewport((3000, 0, 1920, 1080), a, 3840, 1080).unwrap();
+        assert!(vx >= 0.0 && vy >= 0.0 && vx + vw <= 3840.0 && vy + vh <= 1080.0);
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -849,8 +1278,10 @@ struct WallApp {
     hd_on: bool,
     /// 超分模式(off / fsr / anime4k):视频实时热切,BG 下次载入。
     upscale: osu_replay_render::UpscaleMode,
-    /// 目标显示器 bounds(None = 铺满桌面层,双屏即 span;Some = 指定屏)。
+    /// 目标显示器 bounds 兜底(None = 主屏;Some = 调用方显式矩形)。
     monitor: Option<win::MonitorBounds>,
+    /// 目标显示器设备名(Windows `\\.\DISPLAY2` / Wayland `DP-1`;None = 主屏)。
+    monitor_device: Option<String>,
     /// Anime4K 质量档(s/m/l/vl/ul)。
     upscale_quality: String,
     /// 曲目自带 HD mod 位(加载期;与用户 HD 开关取或得到 hd_on)。
@@ -1026,6 +1457,7 @@ impl WallApp {
             hd_on: false,
             upscale: osu_replay_render::UpscaleMode::Off,
             monitor: None,
+            monitor_device: None,
             upscale_quality: "m".into(),
             track_hd: false,
             user_speed: 1.0,
@@ -1707,12 +2139,21 @@ impl WallApp {
     /// window 已空,不会触发"被外部销毁"的重挂流程。
     fn drop_render_session(&mut self) {
         self.sb_layer = None;
-        self.surf = None;
+        if let Some(mut surf) = self.surf.take() {
+            surf.detach_surface();
+        }
         self.atlas = None;
         self.fonts = None;
         self.scene = None;
         self.window = None;
-        self.host = None;
+        #[cfg(windows)]
+        if let Some(host) = self.host.take() {
+            win::refresh_parent(host.parent);
+        }
+        #[cfg(not(windows))]
+        {
+            self.host = None;
+        }
         self.measured_fps = 0;
         self.frame_count = 0;
         log::info!("[render] 暂停(音乐 + 音效继续)");
@@ -1734,6 +2175,10 @@ impl WallApp {
         match result {
             Ok(session) => {
                 self.adopt_render_session(session);
+                if self.upscale != osu_replay_render::UpscaleMode::Off {
+                    self.hot_swap_bg_upscale(self.upscale);
+                }
+                self.clock.note_stall();
                 log::info!("[render] 会话就绪(播放未中断)");
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -1759,8 +2204,38 @@ impl WallApp {
         skin: &mut skin::ResolvedSkin,
         start_ms: f32,
     ) -> Result<RenderSession, String> {
-        if self.window.is_none() && self.create_window(event_loop).is_err() {
-            return Err(String::new()); // 错误事件已在 create_window 内上报
+        #[cfg(target_os = "linux")]
+        let need_window = if self.kde_output && !self.window_is_debug() {
+            self.host.is_none()
+        } else {
+            self.window.is_none()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let need_window = self.window.is_none();
+        if need_window {
+            if self.create_window(event_loop).is_err() {
+                return Err(String::new()); // 错误事件已在 create_window 内上报
+            }
+        } else {
+            // 复用已有窗口时也要把窗口挪到最新的目标显示器并同步 self.desk,
+            // 否则切屏后再 Load 仍按旧显示器位置与尺寸渲染。
+            self.apply_monitor_layout(event_loop, false);
+            // Windows DX12 Flip 模式下,同一 HWND 不能用新 Device 建第二个 SwapChain
+            // (会报 E_ACCESSDENIED 0x80070005)。场景分辨率变化或拷贝/普通模式切换
+            // 需要重建 Sink 时,先完整释放旧会话与旧 HWND,再用新窗口重建。
+            #[cfg(windows)]
+            if !self.window_is_debug() {
+                let want_dup = self.wants_duplicate_sink();
+                let want_scene = self.desired_scene_size();
+                if self.surf.as_ref().is_some_and(|s| {
+                    s.is_duplicate() != want_dup || s.scene_size() != want_scene
+                }) {
+                    self.drop_render_session();
+                    if self.create_window(event_loop).is_err() {
+                        return Err(String::new());
+                    }
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         let target = if self.kde_output && !self.window_is_debug() {
@@ -1772,7 +2247,19 @@ impl WallApp {
         #[cfg(not(target_os = "linux"))]
         let target = {
             let (raw_display, raw_window) = self.raw_handles()?;
-            Target::Window { raw_display, raw_window }
+            if self.wants_duplicate_sink() {
+                let monitors = self
+                    .host
+                    .map(|h| win::monitor_rects_in_parent(h.parent))
+                    .unwrap_or_default();
+                Target::Duplicate {
+                    raw_display,
+                    raw_window,
+                    monitors,
+                }
+            } else {
+                Target::Window { raw_display, raw_window }
+            }
         };
         let atlas_max = self.atlas_limit();
         let existing_surf = self.surf.take();
@@ -1859,15 +2346,153 @@ impl WallApp {
     /// **终极兜底**:桌面挂接彻底失败(attach 三轮重试全拒)时不再报错
     /// 退出 —— 销毁无装饰的暗窗,改开调试窗口继续播放,并上报一次性
     /// 提示;设置里的"调试窗口"开关可主动选择该形态。
+    /// 当前是否处于 Windows 多屏拷贝模式(非调试窗口)。
+    fn wants_duplicate_sink(&self) -> bool {
+        cfg!(windows)
+            && !self.window_is_debug()
+            && win::is_duplicate_mode(self.monitor_device.as_deref())
+    }
+
+    /// 按当前目标显示器配置(`monitor_device` 优先,缺省落到主屏;跨屏/拷贝返回 None)解析物理 bounds。
+    fn resolved_monitor_bounds(&self) -> Option<win::MonitorBounds> {
+        win::resolve_monitor_bounds(self.monitor_device.as_deref(), self.monitor)
+    }
+
+    /// 当前模式对应的内部场景渲染分辨率:拷贝模式取各在线显示器 scene_size 的最大者,
+    /// 保证最高分辨率屏原生清晰、低分辨率屏平滑下采样。
+    fn desired_scene_size(&self) -> (u32, u32) {
+        #[cfg(windows)]
+        if self.wants_duplicate_sink() {
+            if let Some(host) = self.host {
+                let rects = win::monitor_rects_in_parent(host.parent);
+                if let Some(best) = rects
+                    .iter()
+                    .map(|&(_, _, w, h)| scene_size(w, h))
+                    .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+                {
+                    return best;
+                }
+            }
+        }
+        scene_size(self.desk.0, self.desk.1)
+    }
+
+    /// 同步已有壁纸窗口到当前目标显示器(切屏 / 跨屏 / 拷贝 / 显示器热插拔 / 分辨率变化)。
+    /// `allow_rebuild`: 是否在场景内部分辨率或输出形态变化时原地无缝重建渲染会话(不打断音频)。
+    fn apply_monitor_layout(&mut self, event_loop: &ActiveEventLoop, allow_rebuild: bool) {
+        if self.window_is_debug() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(mut host) = self.host {
+            let target_bounds = self.resolved_monitor_bounds();
+            let desired = win::target_rect_in_parent(host.parent, target_bounds);
+            let current = win::child_rect_in_parent(host.child, host.parent);
+            self.refresh_hz = win::monitor_refresh_hz_for(self.monitor_device.as_deref()).max(1);
+            let (px, py, dw, dh) = desired;
+            let want_dup = self.wants_duplicate_sink();
+            let dup_rects = if want_dup {
+                win::monitor_rects_in_parent(host.parent)
+            } else {
+                Vec::new()
+            };
+            let want_scene = if want_dup {
+                dup_rects
+                    .iter()
+                    .map(|&(_, _, w, h)| scene_size(w, h))
+                    .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+                    .unwrap_or_else(|| scene_size(dw.max(1), dh.max(1)))
+            } else {
+                scene_size(dw.max(1), dh.max(1))
+            };
+            let sink_kind_changed = self
+                .surf
+                .as_ref()
+                .is_some_and(|s| s.is_duplicate() != want_dup);
+            let scene_changed = self
+                .surf
+                .as_ref()
+                .is_some_and(|s| s.scene_size() != want_scene);
+            let rects_changed = want_dup
+                && self
+                    .surf
+                    .as_ref()
+                    .is_some_and(|s| s.viewports() != Some(dup_rects.as_slice()));
+            let geom_changed = dw > 0 && dh > 0 && (current != Some(desired) || self.desk != (dw, dh));
+
+            if allow_rebuild && self.surf.is_some() && (sink_kind_changed || scene_changed) {
+                log::info!(
+                    "[monitor] 重建壁纸会话: dup={want_dup} scene={:?}→{:?} target=({px},{py},{dw}×{dh}) device={:?}",
+                    self.scene_size,
+                    want_scene,
+                    self.monitor_device
+                );
+                self.drop_render_session();
+                self.rebuild_render(event_loop);
+                return;
+            }
+            if geom_changed || rects_changed {
+                if geom_changed {
+                    log::info!(
+                        "[monitor] 调整壁纸窗口: current={current:?} → target=({px},{py},{dw}×{dh}) device={:?}",
+                        self.monitor_device
+                    );
+                    let (nw, nh) = win::fill_parent(host.child, host.parent, target_bounds);
+                    host.width = nw.max(1);
+                    host.height = nh.max(1);
+                    self.host = Some(host);
+                    self.desk = (host.width, host.height);
+                }
+                if let Some(surf) = &mut self.surf {
+                    if want_dup {
+                        surf.set_viewports(dup_rects);
+                    }
+                    surf.resize(self.desk.0, self.desk.1);
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.kde_output {
+            let target_bounds = self.resolved_monitor_bounds();
+            let host = win::host_of(target_bounds);
+            self.refresh_hz = win::refresh_hz(target_bounds).max(1);
+            let new_desk = (host.width.max(1), host.height.max(1));
+            self.host = Some(host);
+            if new_desk != self.desk {
+                log::info!(
+                    "[monitor] KDE 目标输出尺寸变化: {}×{} → {}×{}",
+                    self.desk.0,
+                    self.desk.1,
+                    new_desk.0,
+                    new_desk.1
+                );
+                self.desk = new_desk;
+                if allow_rebuild && self.surf.is_some() {
+                    if scene_size(self.desk.0, self.desk.1) != self.scene_size {
+                        self.rebuild_render(event_loop);
+                    } else if let Some(surf) = &mut self.surf {
+                        surf.resize(self.desk.0, self.desk.1);
+                    }
+                } else if let Some(surf) = &mut self.surf {
+                    surf.resize(self.desk.0, self.desk.1);
+                }
+            }
+        }
+    }
+
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let target_bounds = self.resolved_monitor_bounds();
         // ---- Linux KDE 壁纸插件形态:不建窗口,离屏渲染 + 共享内存发布 ----
         #[cfg(target_os = "linux")]
         if self.kde_output && !self.window_is_debug() {
-            let host = win::host_of(self.monitor);
+            let host = win::host_of(target_bounds);
             self.host = Some(host);
             self.window = None;
             self.desk = (host.width.max(1), host.height.max(1));
-            self.refresh_hz = win::refresh_hz(self.monitor).max(1);
+            self.refresh_hz = win::refresh_hz(target_bounds).max(1);
             log::info!("[kde] 目标屏刷新率 {} Hz", self.refresh_hz);
             log::info!(
                 "KDE 壁纸插件模式就绪:{}×{}(画面由 plasmashell 壁纸 item 显示)",
@@ -1896,12 +2521,16 @@ impl WallApp {
         #[cfg(windows)]
         if !self.window_is_debug() {
             // ---- 壁纸形态:隐藏无装饰窗口 → 挂桌面 ----
+            let (init_w, init_h) = target_bounds
+                .map(|(_, _, w, h)| (w.max(1), h.max(1)))
+                .or_else(win::virtual_desktop_size)
+                .unwrap_or((2560, 1440));
             let mut attrs = WindowAttributes::default()
                 .with_title("aria wallpaper")
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_visible(false)
-                .with_inner_size(PhysicalSize::new(2560, 1440)) // 占位,attach 会重设
+                .with_inner_size(PhysicalSize::new(init_w, init_h))
                 .with_no_redirection_bitmap(true);
             if let Some(parent) = win::progman_raw_parent() {
                 attrs = unsafe { attrs.with_parent_window(Some(parent)) };
@@ -1911,7 +2540,7 @@ impl WallApp {
                 .map_err(|e| format!("创建壁纸窗口失败: {e}"))?;
             let window = Arc::new(window);
             let hwnd = win::window_hwnd(&window).map_err(|e| format!("{e}"))?;
-            let host = win::attach(hwnd, self.monitor);
+            let host = win::attach(hwnd, target_bounds);
             if host.width > 0 && host.height > 0 {
                 self.host = Some(host);
                 self.window = Some(window);
@@ -1923,7 +2552,7 @@ impl WallApp {
                 // 忽略鼠标:winit 会因此带上 WS_EX_LAYERED。事后自己 SetWindowLong
                 // 会被下一次样式刷新清掉,raised desktop 就不合成。
                 self.window.as_ref().unwrap().set_visible(true);
-                let sealed = win::reattach(hwnd, self.monitor);
+                let sealed = win::reattach(hwnd, target_bounds);
                 if sealed.width > 0 && sealed.height > 0 {
                     self.host = Some(sealed);
                     self.desk = (sealed.width, sealed.height);
@@ -1932,16 +2561,19 @@ impl WallApp {
                 }
                 win::show_no_activate(hwnd);
                 let hit = self.window.as_ref().unwrap().set_cursor_hittest(false);
+                self.refresh_hz =
+                    win::monitor_refresh_hz_for(self.monitor_device.as_deref()).max(1);
                 log::info!(
-                    "窗口就绪,已附加桌面: {}×{} layered_hittest={hit:?} ex={:#x}",
+                    "窗口就绪,已附加桌面: {}×{} {}Hz layered_hittest={hit:?} ex={:#x}",
                     self.desk.0,
                     self.desk.1,
+                    self.refresh_hz,
                     win::ex_style(hwnd)
                 );
                 self.out.send(&Event::Ready {
                     width: self.desk.0,
                     height: self.desk.1,
-                    refresh_hz: win::monitor_refresh_hz(),
+                    refresh_hz: self.refresh_hz,
                 });
                 return Ok(());
             }
@@ -2829,7 +3461,14 @@ fn prep_render_session(
         }
     };
 
-    let (w, h) = scene_size(desk.0, desk.1);
+    let (w, h) = match &target {
+        Target::Duplicate { monitors, .. } => monitors
+            .iter()
+            .map(|&(_, _, mw, mh)| scene_size(mw, mh))
+            .max_by_key(|&(sw, sh)| (sw as u64) * (sh as u64))
+            .unwrap_or_else(|| scene_size(desk.0, desk.1)),
+        _ => scene_size(desk.0, desk.1),
+    };
 
     // storyboard(虚拟流:文本 + 字节回调,零拷贝)。开关关闭时完全跳过
     // 解析(巨型 SB 省数秒)与渲染 —— 无论谱面是否存在。
@@ -2923,16 +3562,26 @@ fn prep_render_session(
         atlas_max_dim
     );
 
-    // 同一窗口、同一场景尺寸时复用设备和 surface。只换图集。
-    // 场景尺寸变了(换显示器)才整套重建。
+    // 同一窗口、同一输出形态、同一场景尺寸时复用设备和 surface。只换图集。
+    // 场景尺寸或单屏/拷贝形态变化才整套重建;重建前先排空并释放旧 surface。
+    let want_dup = matches!(target, Target::Duplicate { .. });
     let surf = match existing_surf {
-        Some(mut surf) if surf.scene_size() == (w, h) => {
+        Some(mut surf) if surf.scene_size() == (w, h) && surf.is_duplicate() == want_dup => {
             log::info!("[load] 复用渲染设备,只换图集");
+            if let Target::Duplicate { monitors, .. } = target {
+                surf.set_viewports(monitors);
+            }
             surf.set_atlas(&atlas);
             surf.resize(desk.0, desk.1);
             surf
         }
-        _ => Sink::new(target, w, h, &atlas)?,
+        old => {
+            if let Some(mut s) = old {
+                s.detach_surface();
+                drop(s);
+            }
+            Sink::new(target, w, h, &atlas)?
+        }
     };
     // 像素已上传 GPU,释放 CPU 侧图集副本(4096² = 64MB;壁纸端不用
     // set_atlas 热换,区域矩形查询不受影响)
@@ -3057,9 +3706,10 @@ impl WallApp {
                 }
                 Err(e) => self.out.send(&Event::Error { message: format!("{e:#}") }),
             },
-            Command::Load { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, .. } => {
+            Command::Load { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
                 self.upscale_quality = upscale_quality.clone();
                 self.upscale = osu_replay_render::UpscaleMode::parse(&upscale);
+                self.monitor_device = monitor_device.filter(|s| !s.trim().is_empty());
                 self.monitor = monitor.and_then(|v| match v.as_slice() {
                     [x, y, w, h] if *w > 0 && *h > 0 => Some((*x, *y, *w as u32, *h as u32)),
                     _ => None,
@@ -3468,6 +4118,14 @@ impl WallApp {
                 self.ffmpeg_bin = ffmpeg.map(PathBuf::from);
                 self.ffprobe_bin = ffprobe.map(PathBuf::from);
             }
+            Command::SetMonitor { device, monitor } => {
+                self.monitor_device = device.filter(|s| !s.trim().is_empty());
+                self.monitor = monitor.and_then(|v| match v.as_slice() {
+                    [x, y, w, h] if *w > 0 && *h > 0 => Some((*x, *y, *w as u32, *h as u32)),
+                    _ => None,
+                });
+                self.apply_monitor_layout(event_loop, true);
+            }
             Command::SetDebugWindow { on } => {
                 // --preview 启动参数优先:运行期切换对其无效
                 if self.preview_size.is_none() && on != self.debug_window {
@@ -3532,14 +4190,21 @@ impl ApplicationHandler<UserEvent> for WallApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
+        window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
+        // 忽略已主动销毁旧窗口迟到的事件(如跨分辨率切屏重建 HWND 后旧窗口的
+        // Destroyed/Resized),避免误触发 on_detached() 把新窗口也拆掉。
+        if self.window.as_ref().is_none_or(|w| w.id() != window_id) {
+            return;
+        }
         match event {
             WindowEvent::Resized(size) => {
-                self.desk = (size.width.max(1), size.height.max(1));
-                if let Some(surf) = &mut self.surf {
-                    surf.resize(self.desk.0, self.desk.1);
+                if size.width > 0 && size.height > 0 {
+                    self.desk = (size.width, size.height);
+                    if let Some(surf) = &mut self.surf {
+                        surf.resize(self.desk.0, self.desk.1);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.on_redraw(),
@@ -3609,21 +4274,13 @@ impl ApplicationHandler<UserEvent> for WallApp {
             {
                 self.rebuild_audio();
             }
-            // 尺寸跟随:显示器热插拔 / 分辨率变化(只读尺寸;Win32 专属)
+            // 尺寸与位置跟随:显示器热插拔 / 分辨率变化 / 排列变更(Win32 专属)
             #[cfg(windows)]
             if let Some(host) = self.host {
                 // raised desktop:静态壁纸 WorkerW 浮上来会盖住画面。
                 // 每秒核对一次 z 序,缺了就请 shell 再生并压回最底。
                 win::keep_workerw_under(host.child);
-                let (w, h) = win::client_size(host.parent);
-                if w > 0 && h > 0 && (w, h) != self.desk {
-                    log::info!("桌面尺寸变化: {}×{} → {}×{}", self.desk.0, self.desk.1, w, h);
-                    let (w, h) = win::fill_parent(host.child, host.parent, self.monitor);
-                    self.desk = (w.max(1), h.max(1));
-                    if let Some(surf) = &mut self.surf {
-                        surf.resize(self.desk.0, self.desk.1);
-                    }
-                }
+                self.apply_monitor_layout(event_loop, true);
             }
             // 遮挡检测(带迟滞:连续遮挡 1s 才触发,桌面重新可见 0.5s 即恢复)。
             // AutoPause/FsSleep 确认遮挡后会拆窗口并把 host 清空。暂停态
