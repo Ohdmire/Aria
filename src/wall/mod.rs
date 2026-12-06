@@ -724,7 +724,7 @@ impl Out {
 /// 整曲 SoundTouch tempo 预处理:解码(kira/symphonia 全格式)→ 变速
 /// 不变调 → 16bit PCM WAV 临时文件。一首 4 分钟歌 ≈ 1–2 秒。
 fn render_tempo_wav(src: &Path, dst: &Path, speed: f64) -> Result<(), String> {
-    let data = kira::sound::static_sound::StaticSoundData::from_file(src)
+    let data = crate::audio::decode_static_sound_file(src)
         .map_err(|e| format!("解码失败: {e:?}"))?;
     let mut interleaved = Vec::with_capacity(data.frames.len() * 2);
     for f in data.frames.iter() {

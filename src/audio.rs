@@ -34,9 +34,10 @@ use symphonia::core::audio::{
     sample::Sample,
 };
 use symphonia::core::codecs::{CodecParameters, audio::AudioDecoder};
+use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::units::Timestamp;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::units::{TimeBase, Timestamp};
 
 use osu_replay_render::hitsound::{HitsoundEvent, SampleSlot};
 
@@ -643,36 +644,208 @@ fn seek_actual_rel(actual_ts: Timestamp, start_ts: i64, num_frames: usize) -> us
     actual_ts.get().saturating_sub(start_ts).clamp(0, num_frames as i64) as usize
 }
 
+/// 单次拉包内允许连续跳过的损坏包上限(避免彻底损毁的流无限自旋)。
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
+/// 单条解码流最多打几条损坏帧警告,防止坏文件刷爆日志。
+const MAX_LOGGED_DECODE_ERRORS: usize = 5;
+
+/// 将损坏包的 `packet.dur` 换算为等长静音帧数,用于 `DecodeError` 容错占位,
+/// 保证后续音频与谱面时钟零漂移。上限 1 秒,防止畸形包头声明超大时长导致爆内存。
+fn packet_silence_frames(dur: u64, time_base: Option<TimeBase>, sample_rate: u32) -> usize {
+    if sample_rate == 0 {
+        return 0;
+    }
+    match time_base {
+        Some(tb) => {
+            let num = (dur as u128)
+                .saturating_mul(tb.numer.get() as u128)
+                .saturating_mul(sample_rate as u128);
+            (num / tb.denom.get() as u128).min(sample_rate as u128) as usize
+        }
+        None => dur.min(sample_rate as u64) as usize,
+    }
+}
+
+/// 容错拉取并解码下一个音轨包:
+/// - `Ok(Some(frames))`:成功解码或以等长静音帧占位(允许空 Vec 表示被完全裁掉的 priming 包)。
+/// - `Ok(None)`:流自然结束(或截断尾 `UnexpectedEof`)。
+///
+/// Symphonia 对 MP3 等流式容器的个别损坏帧(如 `mpa: huffman decode overrun`)
+/// 会返回可恢复的 `Error::DecodeError`,并在内部自动清空 bit reservoir;若直接
+/// 把该错误透传给 kira `DecodeScheduler`,kira 会立刻置 `encountered_error`
+/// 并在下一音频回调把整条 BGM 停成 `Stopped`(表现为自然播到坏帧处 BGM 突然静音,
+/// 而拖过该时间点重建流后又能正常出声)。此处按包时长填等长静音并继续解码,
+/// 既不中断播放也不引入任何音画时间漂移。
+fn decode_next_packet(
+    format_reader: &mut dyn FormatReader,
+    decoder: &mut dyn AudioDecoder,
+    track_id: u32,
+    sample_rate: u32,
+    time_base: Option<TimeBase>,
+    error_count: &mut usize,
+) -> Result<Option<Vec<Frame>>, FromFileError> {
+    let mut consecutive_errors = 0usize;
+    loop {
+        let packet = match format_reader.next_packet() {
+            Ok(Some(packet)) if packet.track_id == track_id => packet,
+            Ok(Some(_)) => continue,
+            Ok(None) => return Ok(None),
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(None);
+            }
+            Err(SymphoniaError::DecodeError(msg)) => {
+                *error_count = error_count.saturating_add(1);
+                if *error_count <= MAX_LOGGED_DECODE_ERRORS {
+                    log::warn!("[audio] 解封装遇到损坏包,跳过继续解码: {msg}");
+                }
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(SymphoniaError::DecodeError(msg).into());
+                }
+                continue;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(SymphoniaError::ResetRequired.into());
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        match decoder.decode(&packet) {
+            Ok(buffer) => return Ok(Some(load_frames_from_buffer_ref(&buffer)?)),
+            Err(SymphoniaError::DecodeError(msg)) => {
+                *error_count = error_count.saturating_add(1);
+                let silence = packet_silence_frames(packet.dur.get(), time_base, sample_rate);
+                if *error_count <= MAX_LOGGED_DECODE_ERRORS {
+                    log::warn!(
+                        "[audio] 解码遇到损坏帧(pts={}, 以 {} 静音帧占位保持同步): {msg}",
+                        packet.pts.get(),
+                        silence
+                    );
+                }
+                if silence > 0 {
+                    return Ok(Some(vec![Frame::ZERO; silence]));
+                }
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(SymphoniaError::DecodeError(msg).into());
+                }
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(SymphoniaError::ResetRequired.into());
+                }
+            }
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                let silence = packet_silence_frames(packet.dur.get(), time_base, sample_rate);
+                if silence > 0 {
+                    return Ok(Some(vec![Frame::ZERO; silence]));
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// 容错整曲解码为内存 `StaticSoundData`(替代 `kira::StaticSoundData::from_file`),
+/// 用于顺序解码回退与 SoundTouch 变速预处理,遇到个别损坏帧时以静音占位而非整曲失败。
+pub fn decode_static_sound_file(path: &Path) -> Result<StaticSoundData, FromFileError> {
+    let file = std::fs::File::open(path)?;
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    decode_static_sound_source(Box::new(file), &hint)
+}
+
+fn decode_static_sound_source(
+    media_source: Box<dyn MediaSource>,
+    hint: &Hint,
+) -> Result<StaticSoundData, FromFileError> {
+    let mss = MediaSourceStream::new(media_source, Default::default());
+    let mut format_reader =
+        symphonia::default::get_probe().probe(hint, mss, Default::default(), Default::default())?;
+    let default_track = format_reader
+        .default_track(TrackType::Audio)
+        .ok_or(FromFileError::NoDefaultTrack)?;
+    let audio_params = match default_track.codec_params.as_ref() {
+        Some(CodecParameters::Audio(p)) => p,
+        _ => return Err(FromFileError::NoDefaultTrack),
+    };
+    let sample_rate = audio_params
+        .sample_rate
+        .ok_or(FromFileError::UnknownSampleRate)?;
+    let track_id = default_track.id;
+    let time_base = default_track.time_base;
+    let mut decoder =
+        symphonia::default::get_codecs().make_audio_decoder(audio_params, &Default::default())?;
+    let mut frames = Vec::new();
+    let mut error_count = 0usize;
+    while let Some(mut chunk) = decode_next_packet(
+        format_reader.as_mut(),
+        decoder.as_mut(),
+        track_id,
+        sample_rate,
+        time_base,
+        &mut error_count,
+    )? {
+        frames.append(&mut chunk);
+    }
+    Ok(StaticSoundData {
+        sample_rate,
+        frames: frames.into(),
+        settings: StaticSoundSettings::default(),
+        slice: None,
+    })
+}
+
 /// 流式 Symphonia 解码器:替代 `kira 0.12.6` 内置 `SymphoniaDecoder`。
 ///
-/// 解决两处上游缺陷:
+/// 解决三处上游缺陷:
 /// 1. `kira` 的 `DecodeScheduler::new` 在 `start_position = 0` 时也会强行
 ///    `seek(0)`,且忽略 `track.start_ts` —— 首帧 `start_ts > 0` 的 OGG 会直接
 ///    报 `SeekError(OutOfRange)`。本解码器在刚打开且目标为 0 时直接跳过 seek,
 ///    真正 seek 时统一叠加 `start_ts` 并钳制上界。
 /// 2. 探测时附带文件扩展名 Hint,并兼容任意声道位深转换。
+/// 3. 单包 `DecodeError` / `ResetRequired` / 截断尾 `UnexpectedEof` 容错恢复
+///    (坏帧按 `packet.dur` 补静音保持音画同步),防止 kira 因个别损坏帧直接杀掉整条流。
 struct SymphoniaStreamDecoder {
     format_reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     sample_rate: u32,
     num_frames: usize,
     track_id: u32,
+    /// 音轨时间基准(用于将损坏包的 `packet.dur` 精确换算为静音帧数)。
+    time_base: Option<TimeBase>,
     /// 容器音轨的起始时间戳(常见为 0;裁剪/重封装 OGG 可能为正数)。
     start_ts: i64,
     /// 流尚未读取过任何包也未 seek 离开开头:此时 `seek(0)` 是无害空操作。
     at_start: bool,
+    /// 已记录的损坏帧计数(日志限流用)。
+    decode_error_count: usize,
 }
 
 impl SymphoniaStreamDecoder {
     fn from_file(path: &Path) -> Result<Self, FromFileError> {
         let file = std::fs::File::open(path)?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
+        Self::from_source(Box::new(file), &hint)
+    }
+
+    fn from_source(media_source: Box<dyn MediaSource>, hint: &Hint) -> Result<Self, FromFileError> {
+        let mss = MediaSourceStream::new(media_source, Default::default());
         let format_reader = symphonia::default::get_probe().probe(
-            &hint,
+            hint,
             mss,
             Default::default(),
             Default::default(),
@@ -692,6 +865,7 @@ impl SymphoniaStreamDecoder {
             .ok_or(FromFileError::UnknownDuration)?
             .try_into()
             .map_err(|_| FromFileError::UnknownDuration)?;
+        let time_base = default_track.time_base;
         let start_ts = default_track.start_ts.get();
         let track_id = default_track.id;
         let decoder =
@@ -702,8 +876,10 @@ impl SymphoniaStreamDecoder {
             sample_rate,
             num_frames,
             track_id,
+            time_base,
             start_ts,
             at_start: true,
+            decode_error_count: 0,
         })
     }
 }
@@ -721,15 +897,20 @@ impl StreamingDecoder for SymphoniaStreamDecoder {
 
     fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
         self.at_start = false;
-        let packet = loop {
-            match self.format_reader.next_packet()? {
-                Some(packet) if packet.track_id == self.track_id => break packet,
-                Some(_) => continue,
+        loop {
+            match decode_next_packet(
+                self.format_reader.as_mut(),
+                self.decoder.as_mut(),
+                self.track_id,
+                self.sample_rate,
+                self.time_base,
+                &mut self.decode_error_count,
+            )? {
+                Some(frames) if frames.is_empty() => continue,
+                Some(frames) => return Ok(frames),
                 None => return Ok(vec![]),
             }
-        };
-        let buffer = self.decoder.decode(&packet)?;
-        load_frames_from_buffer_ref(&buffer)
+        }
     }
 
     fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
@@ -753,7 +934,7 @@ impl StreamingDecoder for SymphoniaStreamDecoder {
 }
 
 /// 顺序解码回退适配器:当极少数畸形容器无法流式打开/seek 时,用
-/// `StaticSoundData::from_file` 顺序解码到内存并包装为 `StreamingDecoder`,
+/// 容错解码器顺序解码到内存并包装为 `StreamingDecoder`,
 /// 保证任何可读音频都能零报错起播与任意位置 seek。
 struct StaticStreamDecoder {
     frames: Arc<[Frame]>,
@@ -765,7 +946,7 @@ impl StaticStreamDecoder {
     const CHUNK_FRAMES: usize = 2048;
 
     fn from_file(path: &Path) -> Result<Self, FromFileError> {
-        let data = StaticSoundData::from_file(path)?;
+        let data = decode_static_sound_file(path)?;
         Ok(Self {
             frames: data.frames,
             sample_rate: data.sample_rate,
@@ -926,5 +1107,71 @@ mod tests {
         assert_eq!(chunk[0].left, 4.0);
         assert_eq!(dec.decode().unwrap().len(), 0);
         assert_eq!(dec.seek(999).unwrap(), 10);
+    }
+
+    #[test]
+    fn packet_silence_frames_converts_and_caps() {
+        let tb_44k = TimeBase::try_new(1, 44_100);
+        assert_eq!(packet_silence_frames(1152, tb_44k, 44_100), 1152);
+        let tb_ms = TimeBase::try_new(1, 1_000);
+        assert_eq!(packet_silence_frames(100, tb_ms, 44_100), 4_410);
+        assert_eq!(packet_silence_frames(1152, None, 44_100), 1152);
+        assert_eq!(packet_silence_frames(0, tb_44k, 44_100), 0);
+        assert_eq!(packet_silence_frames(1152, tb_44k, 0), 0);
+        // 畸形包头声明超大时长时封顶 1 秒,绝不爆内存
+        assert_eq!(packet_silence_frames(u64::MAX, tb_44k, 44_100), 44_100);
+        assert_eq!(packet_silence_frames(u64::MAX, None, 48_000), 48_000);
+    }
+
+    /// 构造 4 帧合法的 MPEG-1 Layer3 (32kbps/44100Hz/单声道,每帧 104 字节 / 1152 样本),
+    /// 并将第 2 帧 side_info 破坏以触发 Symphonia `DecodeError`:
+    /// 流式与整曲容错解码器都必须以等长静音占位并继续解码后续帧,总帧数零漂移。
+    #[test]
+    fn decoders_recover_from_corrupt_mp3_packet_without_drift() {
+        // MPEG-1 Layer3, no CRC, 32kbps, 44100Hz, no padding, mono => 104 bytes/frame
+        const FRAME_LEN: usize = 104;
+        const HEADER: [u8; 4] = [0xFF, 0xFB, 0x10, 0xC0];
+        let mut mp3 = Vec::with_capacity(FRAME_LEN * 5);
+        // 第 0 帧: 标准 Info/Xing 头帧(单声道 side_info 占 17 字节,偏移 4+17=21)声明 4 个音频帧
+        let mut info_frame = [0u8; FRAME_LEN];
+        info_frame[..4].copy_from_slice(&HEADER);
+        info_frame[21..25].copy_from_slice(b"Info");
+        info_frame[25..29].copy_from_slice(&1u32.to_be_bytes()); // FRAMES_FLAG
+        info_frame[29..33].copy_from_slice(&4u32.to_be_bytes()); // 4 audio frames
+        mp3.extend_from_slice(&info_frame);
+        for i in 0..4 {
+            let mut frame = [0u8; FRAME_LEN];
+            frame[..4].copy_from_slice(&HEADER);
+            if i == 1 {
+                // 破坏第 2 帧的 side_info / main_data,触发 Layer3 DecodeError
+                frame[4..40].fill(0xFF);
+            }
+            mp3.extend_from_slice(&frame);
+        }
+
+        let mut hint = Hint::new();
+        hint.with_extension("mp3");
+
+        // 1. 流式解码器:不中断流,记录 1 次坏帧并输出完整 4×1152 帧
+        let mut stream =
+            SymphoniaStreamDecoder::from_source(Box::new(std::io::Cursor::new(mp3.clone())), &hint)
+                .expect("应成功打开 MP3 流");
+        let mut streamed_frames = 0usize;
+        loop {
+            let chunk = stream.decode().expect("损坏帧应被容错占位而非报错终止");
+            if chunk.is_empty() {
+                break;
+            }
+            streamed_frames += chunk.len();
+        }
+        assert_eq!(stream.decode_error_count, 1, "应恰好捕获并恢复 1 个损坏帧");
+        assert_eq!(streamed_frames, 4 * 1152, "占位静音后总帧数必须保持 4×1152 零漂移");
+
+        // 2. 整曲静态解码(StaticStreamDecoder 回退 & SoundTouch 变速共用):同样完整通过
+        let static_data =
+            decode_static_sound_source(Box::new(std::io::Cursor::new(mp3)), &hint)
+                .expect("整曲容错解码不应因单个损坏帧失败");
+        assert_eq!(static_data.sample_rate, 44_100);
+        assert_eq!(static_data.frames.len(), 4 * 1152);
     }
 }
