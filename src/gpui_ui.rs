@@ -644,7 +644,7 @@ fn drag_edge_scroll_delta(pointer_y: f32, list_top: f32, view_h: f32, dt: f32) -
 }
 
 /// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一),再点同一位取消。
-/// 位值与 osu! legacy 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512。
+/// 位值与 osu! legacy 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512, FL=1024。
 fn toggle_mod(bits: u32, bit: u32) -> u32 {
     if bits & bit != 0 {
         return bits & !bit;
@@ -1575,6 +1575,7 @@ impl App {
             "skin": skin,
             "force_colours": self.settings.force_skin_colours,
             "hidden": self.settings.hidden,
+            "flashlight": self.settings.flashlight,
             "fail": self.settings.fail,
             "loop_playback": self.settings.play_mode == crate::playlist::PlayMode::SingleLoop,
             "beatmap_hitsounds": eff.beatmap_hitsounds,
@@ -1999,6 +2000,7 @@ impl App {
             hud,
             pp,
             hit_anim,
+            kiai_flash,
             brk_lighten,
             cursor_on,
             cursor_sz,
@@ -2025,6 +2027,7 @@ impl App {
                 s.hud,
                 s.pp,
                 !s.reduce_anim,
+                s.kiai_flash,
                 s.break_lighten,
                 s.cursor,
                 s.cursor_size,
@@ -2052,6 +2055,7 @@ impl App {
             json!({"cmd": "set_hud", "on": hud}),
             json!({"cmd": "set_pp", "on": pp}),
             json!({"cmd": "set_hit_animations", "on": hit_anim}),
+            json!({"cmd": "set_kiai_flash", "on": kiai_flash}),
             json!({"cmd": "set_break_lighten", "on": brk_lighten}),
             json!({"cmd": "set_cursor", "on": cursor_on}),
             json!({"cmd": "set_cursor_size", "x": cursor_sz}),
@@ -2090,10 +2094,12 @@ impl App {
             json!({"cmd": "set_snaking_in", "on": s.snaking_in}),
             json!({"cmd": "set_snaking_out", "on": s.snaking_out}),
             json!({"cmd": "set_hidden", "on": s.hidden}),
+            json!({"cmd": "set_flashlight", "on": s.flashlight}),
             json!({"cmd": "set_hud", "on": s.hud}),
             json!({"cmd": "set_pp", "on": s.pp}),
             json!({"cmd": "set_break_lighten", "on": s.break_lighten}),
             json!({"cmd": "set_hit_animations", "on": !s.reduce_anim}),
+            json!({"cmd": "set_kiai_flash", "on": s.kiai_flash}),
             json!({"cmd": "set_gameplay_hidden", "on": s.gameplay_hidden}),
             json!({"cmd": "set_fade", "on": s.fade_audio}),
             json!({"cmd": "set_cursor", "on": s.cursor}),
@@ -2486,9 +2492,9 @@ impl App {
         self.save_queue();
     }
 
-    /// 队列条目 mods 循环(无 → HD → HR → DT → NC)。
+    /// 队列条目 mods 循环(无 → HD → HR → DT → NC → FL)。
     fn cycle_queue_mods(&mut self, i: usize) {
-        const MODS: [u32; 5] = [0, 8, 16, 64, 512];
+        const MODS: [u32; 6] = [0, 8, 16, 64, 512, 1024];
         let Some(t) = self.queue.get_mut(i) else { return };
         let cur = MODS.iter().position(|v| *v == t.mods).unwrap_or(0);
         t.mods = MODS[(cur + 1) % MODS.len()];
@@ -2586,6 +2592,10 @@ impl App {
                 self.settings.reduce_anim = !self.settings.reduce_anim;
                 self.send(json!({"cmd": "set_hit_animations", "on": !self.settings.reduce_anim}));
             }
+            "kiai_flash" => {
+                self.settings.kiai_flash = !self.settings.kiai_flash;
+                self.send(json!({"cmd": "set_kiai_flash", "on": self.settings.kiai_flash}));
+            }
             "force_skin_colours" => {
                 self.settings.force_skin_colours = !self.settings.force_skin_colours;
                 self.send(json!({
@@ -2623,6 +2633,10 @@ impl App {
             "hidden" => {
                 self.settings.hidden = !self.settings.hidden;
                 self.send(json!({"cmd": "set_hidden", "on": self.settings.hidden}));
+            }
+            "flashlight" => {
+                self.settings.flashlight = !self.settings.flashlight;
+                self.send(json!({"cmd": "set_flashlight", "on": self.settings.flashlight}));
             }
             "fail" => {
                 self.settings.fail = !self.settings.fail;
@@ -2747,7 +2761,7 @@ impl App {
                 };
             }
             "quick_mods" => {
-                const MODS: [u32; 7] = [0, 8, 16, 2, 64, 256, 512];
+                const MODS: [u32; 8] = [0, 8, 16, 2, 64, 256, 512, 1024];
                 let i = MODS.iter().position(|v| *v == self.settings.quick_mods).unwrap_or(0);
                 self.settings.quick_mods = MODS[(i + 1) % MODS.len()];
             }
@@ -3639,7 +3653,7 @@ fn tri_value(key: &str) -> Option<bool> {
 }
 
 fn mods_label(bits: u32) -> String {
-    let names = [(8u32, "HD"), (16, "HR"), (2, "EZ"), (64, "DT"), (256, "HT"), (512, "NC")];
+    let names = [(8u32, "HD"), (16, "HR"), (2, "EZ"), (64, "DT"), (256, "HT"), (512, "NC"), (1024, "FL")];
     let on: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
     if on.is_empty() { crate::t!("label.none").to_string() } else { on.join("+") }
 }
@@ -6919,11 +6933,13 @@ impl App {
             })
             .child(self.toggle_row(crate::t!("settings.storyboard"), s.storyboard, "storyboard", cx))
             .child(self.toggle_row("HD (Hidden)", s.hidden, "hidden", cx))
+            .child(self.toggle_row("FL (Flashlight)", s.flashlight, "flashlight", cx))
             .child(self.toggle_row("HUD", s.hud, "hud", cx))
             .child(self.toggle_row(crate::t!("settings.pp"), s.pp, "pp", cx))
             .child(self.toggle_row(crate::t!("settings.hide_gameplay"), s.gameplay_hidden, "gameplay_hidden", cx))
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))
+            .child(self.toggle_row(crate::t!("settings.kiai_flash"), s.kiai_flash, "kiai_flash", cx))
             .child(self.slider_row(crate::t!("settings.bg_opacity"), "bg_opacity", s.bg_opacity, format!("{:.0}%", s.bg_opacity * 100.0), cx))
             .child(self.toggle_row(crate::t!("settings.snaking_in"), s.snaking_in, "snaking_in", cx))
             .child(self.toggle_row(crate::t!("settings.snaking_out"), s.snaking_out, "snaking_out", cx))
@@ -8303,6 +8319,7 @@ impl App {
                                 ("DT", 64),
                                 ("HT", 256),
                                 ("NC", 512),
+                                ("FL", 1024),
                             ]
                             .into_iter()
                             .map(|(l, b)| chip(l, b, cx))),
@@ -8643,7 +8660,8 @@ impl App {
                                     .child(chip("EZ", 2, cx))
                                     .child(chip("DT", 64, cx))
                                     .child(chip("HT", 256, cx))
-                                    .child(chip("NC", 512, cx)),
+                                    .child(chip("NC", 512, cx))
+                                    .child(chip("FL", 1024, cx)),
                             ),
                     )
                     .child(
@@ -9950,8 +9968,13 @@ mod mods_tests {
         assert_eq!(toggle_mod(64 | 256, 512), 512, "开 NC 关 DT+HT");
         // 再点同一位取消
         assert_eq!(toggle_mod(8, 8), 0);
-        // 不同组不互相影响(HD 可与 HR 共存)
+        // 不同组不互相影响(HD/FL 可与 HR/DT/NC 共存)
         assert_eq!(toggle_mod(8, 16), 8 | 16);
         assert_eq!(toggle_mod(8 | 64, 512), 8 | 512);
+        assert_eq!(toggle_mod(0, 1024), 1024);
+        assert_eq!(toggle_mod(1024, 1024), 0);
+        assert_eq!(toggle_mod(8 | 512, 1024), 8 | 512 | 1024);
+        assert_eq!(mods_label(1024), "FL");
+        assert_eq!(mods_label(8 | 1024), "HD+FL");
     }
 }

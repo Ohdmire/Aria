@@ -806,6 +806,7 @@ const MOD_HD: u32 = 1 << 3;
 const MOD_DT: u32 = 1 << 6;
 const MOD_HT: u32 = 1 << 8;
 const MOD_NC: u32 = 1 << 9;
+const MOD_FL: u32 = 1 << 10;
 
 /// 曲目速率 mod → 游戏倍速(DT/NC 1.5,HT 0.75,无 1.0)。
 fn mods_rate(mods: u32) -> f32 {
@@ -833,7 +834,9 @@ struct LoadParams {
     force_colours: bool,
     /// HD(Hidden)视觉,加载期生效。
     hidden: bool,
-    /// osu! legacy mod 位(HD/HR/EZ/DT/HT/NC;见 [`MOD_*`] 常量)。
+    /// FL(Flashlight)视觉,实时可切。
+    flashlight: bool,
+    /// osu! legacy mod 位(HD/HR/EZ/DT/HT/NC/FL;见 [`MOD_*`] 常量)。
     mods: u32,
     /// storyboard / 视频层渲染开关(关 = 不解析不渲染)。
     storyboard: bool,
@@ -1254,6 +1257,9 @@ struct WallApp {
     /// osu! 打击动画(true = 完整动画,默认;false = 减少模式:命中
     /// 圆圈 60ms 整体淡出)。实时生效(纯渲染旗标)。
     hit_animations: bool,
+    /// Legacy Kiai 节拍闪烁(`LegacyKiaiFlashingDrawable`):故意默认关
+    /// (刻意实现,避免常驻桌面视觉干扰)。
+    kiai_flash: bool,
     /// 休息段背景变亮(break 期间背景图暗度 −0.3,800ms 淡变)。
     break_lighten: bool,
     /// 光标渲染开关(关 = 光标与拖尾都不画)。
@@ -1276,6 +1282,8 @@ struct WallApp {
     fade_audio: bool,
     /// HD(Hidden)视觉(实时;场景渲染旗标)= 用户开关 | 曲目 HD mod。
     hd_on: bool,
+    /// FL(Flashlight)视觉(实时;场景渲染旗标)= 用户开关 | 曲目 FL mod。
+    fl_on: bool,
     /// 超分模式(off / fsr / anime4k):视频实时热切,BG 下次载入。
     upscale: osu_replay_render::UpscaleMode,
     /// 目标显示器 bounds 兜底(None = 主屏;Some = 调用方显式矩形)。
@@ -1286,6 +1294,8 @@ struct WallApp {
     upscale_quality: String,
     /// 曲目自带 HD mod 位(加载期;与用户 HD 开关取或得到 hd_on)。
     track_hd: bool,
+    /// 曲目自带 FL mod 位(加载期;与用户 FL 开关取或得到 fl_on)。
+    track_fl: bool,
     /// 用户倍速(播放条变速按钮;实际速度 = track_rate × user_speed)。
     user_speed: f32,
     /// 曲目速率 mod(DT/NC=1.5,HT=0.75,无=1.0)。
@@ -1442,6 +1452,7 @@ impl WallApp {
             hud_visible: false,
             pp_display: false,
             hit_animations: true,
+            kiai_flash: false, // 壁纸刻意默认关闭 Legacy Kiai 节拍闪烁
             break_lighten: false, // 壁纸特设:与上游默认相反
             cursor_on: true,
             cursor_size: 1.0,
@@ -1455,11 +1466,13 @@ impl WallApp {
             video_enabled: true,
             fade_audio: true,
             hd_on: false,
+            fl_on: false,
             upscale: osu_replay_render::UpscaleMode::Off,
             monitor: None,
             monitor_device: None,
             upscale_quality: "m".into(),
             track_hd: false,
+            track_fl: false,
             user_speed: 1.0,
             track_rate: 1.0,
             pitch_preserve: true,
@@ -1757,10 +1770,12 @@ impl WallApp {
         self.beatmap_hitsounds = p.beatmap_hitsounds;
         self.sb_enabled = p.storyboard;
         self.video_enabled = p.video;
-        // mods:HD 并入视觉开关;速率 mod 与用户倍速相乘得到会话速度;
+        // mods:HD/FL 并入视觉开关;速率 mod 与用户倍速相乘得到会话速度;
         // NC 不做音调补偿(升调即 nightcore 听感)
         self.track_hd = p.mods & MOD_HD != 0;
         self.hd_on = p.hidden || self.track_hd;
+        self.track_fl = p.mods & MOD_FL != 0;
+        self.fl_on = p.flashlight || self.track_fl;
         self.track_rate = mods_rate(p.mods);
         self.pitch_preserve = p.mods & MOD_NC == 0;
         if self.render_desired() {
@@ -2276,6 +2291,7 @@ impl WallApp {
             self.hud_visible,
             self.pp_display,
             self.hit_animations,
+            self.kiai_flash,
             self.break_lighten,
             self.cursor_on,
             self.cursor_size,
@@ -2288,6 +2304,7 @@ impl WallApp {
             self.sb_enabled,
             self.video_enabled,
             self.hd_on,
+            self.fl_on,
             self.ffmpeg_bin.as_deref(),
             self.ffprobe_bin.as_deref(),
             self.upscale,
@@ -2904,7 +2921,8 @@ impl WallApp {
             self.atlas = Some(atlas);
             self.fonts = Some(fonts);
             if let Some(scene) = &mut self.scene {
-                scene.pro_skin = !resolved.is_legacy();
+                // 内置 Argon 皮肤在 osu_replay_render 中已统一只保留 Argon Pro
+                // (刻意移除普通 Argon 分支);用户 legacy 皮肤由 ResolvedSkin 自动走 legacy 路径。
                 scene.invalidate_skin_cache();
             }
         }
@@ -3204,6 +3222,7 @@ impl WallApp {
             scene.hud.visible = self.hud_visible;
             scene.hud.pp_display = self.pp_display;
             scene.hit_animations = self.hit_animations;
+            scene.kiai_flash = self.kiai_flash;
             scene.break_lighten = self.break_lighten;
             scene.show_cursor = self.cursor_on;
             scene.cursor_size = self.cursor_size;
@@ -3214,6 +3233,8 @@ impl WallApp {
             scene.hud.ur_bar = false; // autoplay 无 UR/热图意义,恒关
             scene.hud.offset_heatmap = false;
             scene.gameplay_hidden = self.gameplay_hidden;
+            scene.hidden = self.hd_on;
+            scene.flashlight = self.fl_on;
             self.scene = Some(scene);
         }
         self.hs_cursor = 0;
@@ -3438,6 +3459,7 @@ fn prep_render_session(
     hud: bool,
     pp: bool,
     hit_animations: bool,
+    kiai_flash: bool,
     break_lighten: bool,
     cursor_on: bool,
     cursor_size: f32,
@@ -3450,6 +3472,7 @@ fn prep_render_session(
     storyboard: bool,
     video: bool,
     hd_on: bool,
+    fl_on: bool,
     ffmpeg_bin: Option<&std::path::Path>,
     ffprobe_bin: Option<&std::path::Path>,
     upscale: osu_replay_render::UpscaleMode,
@@ -3658,6 +3681,7 @@ fn prep_render_session(
     scene.hud.visible = hud;
     scene.hud.pp_display = pp;
     scene.hit_animations = hit_animations;
+    scene.kiai_flash = kiai_flash;
     scene.break_lighten = break_lighten;
     scene.show_cursor = cursor_on;
     scene.cursor_size = cursor_size.clamp(0.1, 2.0);
@@ -3671,8 +3695,9 @@ fn prep_render_session(
     scene.hud.offset_heatmap = false;
     scene.gameplay_hidden = gameplay_hidden;
     scene.hidden = hd_on;
-    // 皮肤:用户皮肤目录或 Argon Pro
-    scene.pro_skin = !skin.is_legacy();
+    scene.flashlight = fl_on;
+    // 皮肤:内置 Argon 仅保留 Argon Pro(刻意不保留普通 Argon),legacy 皮肤走用户皮肤目录
+    let _ = &skin;
     scene.bg_opacity = if has_bg { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
     // lazer 单一 DimLevel:背景与 storyboard(含视频)同一亮度(用户设置
     // 实时生效)。无背景图时不衰减(SB 是唯一内容)。
@@ -3716,7 +3741,7 @@ impl WallApp {
                 }
                 Err(e) => self.out.send(&Event::Error { message: format!("{e:#}") }),
             },
-            Command::Load { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
+            Command::Load { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
                 self.upscale_quality = upscale_quality.clone();
                 self.upscale = osu_replay_render::UpscaleMode::parse(&upscale);
                 self.monitor_device = monitor_device.filter(|s| !s.trim().is_empty());
@@ -3726,7 +3751,7 @@ impl WallApp {
                 });
                 self.apply_load(
                     event_loop,
-                    LoadParams { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
+                    LoadParams { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
                 );
             }
             Command::Reload => {
@@ -4055,6 +4080,12 @@ impl WallApp {
                     scene.show_cursor_ripples = on;
                 }
             }
+            Command::SetKiaiFlash { on } => {
+                self.kiai_flash = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.kiai_flash = on;
+                }
+            }
             Command::SetSkin { skin, force_colours } => {
                 let same = self.last_load.as_ref().is_some_and(|l| l.skin == skin);
                 if same {
@@ -4080,6 +4111,12 @@ impl WallApp {
                 self.hd_on = on || self.track_hd;
                 if let Some(scene) = &mut self.scene {
                     scene.hidden = self.hd_on;
+                }
+            }
+            Command::SetFlashlight { on } => {
+                self.fl_on = on || self.track_fl;
+                if let Some(scene) = &mut self.scene {
+                    scene.flashlight = self.fl_on;
                 }
             }
             Command::SetVideo { on } => {

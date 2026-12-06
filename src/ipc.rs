@@ -48,9 +48,10 @@ pub enum Command {
     /// None = 内置 Argon)。
     /// `force_colours`:皮肤 combo 颜色强制覆盖谱面 [Colours]。
     /// `hidden`:HD(Hidden)视觉,加载期生效。
-    /// `mods`:osu! legacy mod 位(壁纸可选 HD/HR/EZ/DT/HT/NC)。难度类
+    /// `flashlight`:FL(Flashlight)视觉,可实时热切换。
+    /// `mods`:osu! legacy mod 位(壁纸可选 HD/HR/EZ/DT/HT/NC/FL)。难度类
     /// (HR/EZ)改判定难度并镜像 playfield,速率类(DT/HT/NC)按 rate
-    /// 加速整个会话(NC 额外保留 BGM 升调),HD 为视觉;加载期生效。
+    /// 加速整个会话(NC 额外保留 BGM 升调),HD/FL 为视觉。
         /// `storyboard`/`video`:storyboard 与其视频层渲染开关(关 = 完全
         /// 跳过解析与渲染,无论谱面是否存在)。
         /// `beatmap_hitsounds`:谱面自带音效开关(lazer "Beatmap
@@ -73,6 +74,8 @@ pub enum Command {
             force_colours: bool,
             #[serde(default)]
             hidden: bool,
+            #[serde(default)]
+            flashlight: bool,
             #[serde(default)]
             mods: u32,
             #[serde(default = "default_on")]
@@ -143,6 +146,8 @@ pub enum Command {
     SetCursorTrail { on: bool },
     /// 光标波纹(lazer ShowCursorRipples,实时生效)。
     SetCursorRipples { on: bool },
+    /// Legacy Kiai 节拍闪烁开关(刻意默认关;实时生效)。
+    SetKiaiFlash { on: bool },
     /// 皮肤热切换(不重载不重解析):重解皮肤 → 重打包图集 →
     /// set_atlas 热换 GPU 纹理 → 重置皮肤缓存 → 重涂 combo 色 →
     /// 热换打击音效采样。音频/时钟/判定/storyboard 全部保留;
@@ -163,6 +168,8 @@ pub enum Command {
     SetBgOpacity { v: f32 },
     /// HD(Hidden)视觉,实时生效(纯渲染旗标,不重载)。
     SetHidden { on: bool },
+    /// FL(Flashlight)视觉,实时生效(纯渲染旗标,不重载)。
+    SetFlashlight { on: bool },
     /// storyboard 视频层,实时生效(不解码不画;不重载)。
     SetVideo { on: bool },
     /// 超分模式(off / fsr / anime4k-a|b|c)+ Anime4K 质量档

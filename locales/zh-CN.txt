@@ -187,6 +187,7 @@ settings.hide_gameplay = 隐藏游玩画面
 settings.hits_volume = 打击音效音量
 settings.hitsound = 打击音效
 settings.hotkeys_enable = 启用全局快捷键
+settings.kiai_flash = Kiai 节拍闪烁
 settings.language = 语言
 settings.lazer_dir = osu!lazer 目录
 settings.log = 记录日志

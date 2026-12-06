@@ -825,6 +825,7 @@ Sprite,Background,Centre,\"SB\\Flashy.jpg\",320,240
             skin: None,
             force_colours: false,
             hidden: false,
+            flashlight: false,
             storyboard: true,
             video: true,
             beatmap_hitsounds: true,

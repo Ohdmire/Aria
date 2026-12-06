@@ -102,6 +102,10 @@ pub struct Settings {
     /// 圆圈 60ms 整体淡出替代弹出动画。默认关 = 完整动画。
     #[serde(default)]
     pub reduce_anim: bool,
+    /// Legacy Kiai 节拍闪烁(`LegacyKiaiFlashingDrawable`):故意默认关
+    /// (刻意实现,避免常驻桌面视觉干扰;需在设置中手动开启)。
+    #[serde(default)]
+    pub kiai_flash: bool,
     /// 休息段背景变亮(lazer "Lighten during breaks"):break 期间
     /// 背景图暗度亮起 0.3,进出以 800ms 淡变;前奏与曲末同算 break。
     /// 壁纸特设默认关 —— 刻意与上游/lazer 默认(开)不同,壁纸常驻
@@ -144,6 +148,9 @@ pub struct Settings {
     /// HD(Hidden)视觉:物件在命中前淡出。纯视觉,不改判定;加载期生效。
     #[serde(default)]
     pub hidden: bool,
+    /// FL(Flashlight)视觉:跟随光标的探照灯遮罩(纯视觉,实时生效)。
+    #[serde(default)]
+    pub flashlight: bool,
     /// storyboard 渲染开关(关 = 完全跳过解析与渲染,巨型 SB 可省数秒加载;
     /// 视频随之一并关闭——lazer ShowStoryboard 同款单开关)。
     #[serde(default = "default_on")]
@@ -379,6 +386,7 @@ impl Default for Settings {
             hud: false,
             pp: false,
             reduce_anim: false,
+            kiai_flash: false,
             break_lighten: false,
             cursor: true,
             cursor_size: default_cursor_size(),
@@ -392,6 +400,7 @@ impl Default for Settings {
             ffprobe: None,
             bg_opacity: default_bg_opacity(),
             hidden: false,
+            flashlight: false,
             storyboard: default_on(),
             skin: None,
             force_skin_colours: false,
@@ -618,6 +627,19 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.break_lighten, "缺字段应回落默认关");
+    }
+
+    #[test]
+    fn fl_and_kiai_flash_default_off() {
+        let d = Settings::default();
+        assert!(!d.flashlight, "FL 视觉开关默认关");
+        assert!(!d.kiai_flash, "Legacy Kiai 节拍闪烁刻意默认关");
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert!(!legacy.flashlight, "缺字段 FL 应回落默认关");
+        assert!(!legacy.kiai_flash, "缺字段 kiai_flash 应回落默认关");
     }
 
     /// 全局快捷键默认关闭,且不预设任何组合(留给用户自行填写)。
