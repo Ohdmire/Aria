@@ -721,6 +721,8 @@ struct App {
     about_thanks_scroll: gpui::ScrollHandle,
     /// 曲库还没加载完时的待播请求。
     pending_play: Option<(String, Option<String>, u32)>,
+    /// 最近一次成功下发到壁纸子进程的曲目 `(set_id, sha2, mods)`(重启壁纸进程时恢复用)。
+    playing_track: Option<(String, Option<String>, u32)>,
     path_cache: HashMap<String, PathEntry>,
     status_line: String,
     monitors: Vec<(String, String)>,
@@ -1027,6 +1029,7 @@ impl App {
             settings_scroll: gpui::ScrollHandle::new(),
             about_thanks_scroll: gpui::ScrollHandle::new(),
             pending_play: None,
+            playing_track: None,
             path_cache: load_path_cache(),
             status_line: String::new(),
             monitors: monitor_choices(),
@@ -1383,6 +1386,11 @@ impl App {
     }
 
     fn play(&mut self, set_id: &str, sha2: Option<&str>, mods: u32) {
+        self.play_at(set_id, sha2, mods, 0.0);
+    }
+
+    fn play_at(&mut self, set_id: &str, sha2: Option<&str>, mods: u32, start_ms: f32) {
+        let start_ms = start_ms.max(0.0);
         // 曲库还没解析完:若该难度已有路径缓存则直接开播,否则挂起等曲库
         let cached_explicit = sha2
             .filter(|s| !s.is_empty())
@@ -1450,6 +1458,7 @@ impl App {
         let cmd = serde_json::json!({
             "cmd": "load", "path": path,
             "speed": self.settings.speed,
+            "start": start_ms,
             "manifest": manifest,
             "storyboard": eff.storyboard,
             "video": eff.storyboard,
@@ -1468,9 +1477,14 @@ impl App {
         let sent = child.send_raw(&cmd.to_string()).is_ok();
         if sent {
             self.playing = true;
-            // 新曲从 0 开始:先把进度锚点归零,避免切歌瞬间还显示上一首的
-            // 位置(子进程每秒才报一次状态)。
-            self.prog_ms = 0.0;
+            self.playing_track = Some((
+                set_id.to_string(),
+                (!chosen.is_empty()).then_some(chosen.clone()),
+                mods,
+            ));
+            // 同步本地进度锚点到起播点,避免切歌或重启子进程瞬间显示旧进度。
+            let start_secs = start_ms as f64 / 1000.0;
+            self.prog_ms = start_secs;
             self.prog_at = std::time::Instant::now();
             self.seek_guard = std::time::Instant::now();
             // 新曲状态到达前,忽略旧曲每秒回报的 t_ms,否则进度条会
@@ -1479,7 +1493,7 @@ impl App {
             self.awaiting_start = true;
             if let Ok(mut st) = self.status.lock() {
                 self.load_seq_seen = st.load_seq;
-                st.t = 0.0;
+                st.t = start_secs;
             }
             self.current_title(set_id, Some(&chosen));
         }
@@ -2150,9 +2164,16 @@ impl App {
     fn unload(&mut self) {
         self.send(json!({"cmd": "unload"}));
         self.playing = false;
+        self.playing_track = None;
         self.awaiting_start = false;
         self.prog_ms = 0.0;
         self.prog_at = std::time::Instant::now();
+        if let Ok(mut st) = self.status.lock() {
+            st.t = 0.0;
+            st.duration = 0.0;
+            st.playing = false;
+            st.ended = false;
+        }
     }
 
     fn remove_at(&mut self, i: usize) {
@@ -6731,6 +6752,12 @@ impl App {
     }
 
     fn restore_wallpaper(&mut self) {
+        self.unload();
+        #[cfg(windows)]
+        {
+            crate::win::refresh_desktop();
+            self.toast(crate::t!("toast.wallpaper_restored"));
+        }
         #[cfg(target_os = "linux")]
         match crate::kde::restore_wallpaper() {
             Ok(()) => self.toast(crate::t!("toast.wallpaper_restored")),
@@ -6739,16 +6766,63 @@ impl App {
     }
 
     fn restart_child(&mut self) {
+        let was_playing = self.playing;
+        let (dur, eff_speed) = self.status_dur_and_speed();
+        let resume_secs = interp_progress_secs(
+            self.prog_ms,
+            self.prog_at,
+            std::time::Instant::now(),
+            self.playing,
+            self.awaiting_start,
+            eff_speed,
+            dur,
+        );
+        let resume_track = self.playing_track.clone().or_else(|| {
+            let loaded = self.status.lock().map(|s| s.duration > 0.0).unwrap_or(false) || was_playing;
+            if !loaded {
+                return None;
+            }
+            self.settings
+                .lazer_set
+                .clone()
+                .map(|id| (id, self.settings.lazer_sha2.clone(), 0))
+                .or_else(|| {
+                    self.queue
+                        .get(self.pos)
+                        .map(|t| (t.set_id.clone(), t.sha2.clone(), t.mods))
+                })
+        });
         if let Some(mut c) = self.child.take() {
             let _ = c.child.kill();
             let _ = c.child.wait();
         }
+        if let Ok(mut st) = self.status.lock() {
+            st.t = 0.0;
+            st.playing = false;
+            st.ended = false;
+        }
         self.child = spawn_wallpaper(self.status.clone());
-        // 重启出来的进程同样要补齐设置(渲染模式/帧率等),否则会退回默认
+        // 重启出来的进程同样要补齐设置(渲染模式/帧率/显示器等),否则会退回默认;
+        // 子进程按需在 Load 时建壁纸窗口,若之前在播放/暂停着曲目则原地重载恢复。
         if self.child.is_some() {
             self.send_child_settings();
+            if let Some((set_id, sha, mods)) = resume_track {
+                let start_ms = if dur > 0.0 && resume_secs >= dur - 0.5 {
+                    0.0
+                } else {
+                    (resume_secs * 1000.0) as f32
+                };
+                self.play_at(&set_id, sha.as_deref(), mods, start_ms);
+                if !was_playing {
+                    self.playing = false;
+                    self.send(json!({"cmd": "pause"}));
+                }
+            }
+            self.toast(crate::t!("toast.wallpaper_restarted"));
+        } else {
+            self.playing = false;
+            self.toast(crate::t!("toast.wallpaper_failed"));
         }
-        self.toast(crate::t!("toast.wallpaper_restarted"));
     }
 
     fn dropdown_row(

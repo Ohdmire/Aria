@@ -45,7 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, SendMessageTimeoutW, WM_NCLBUTTONDOWN, WM_SHOWWINDOW, WM_SIZE,
     WM_SYSCOMMAND, HTCLOSE, SC_CLOSE,
-    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION,
+    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SystemParametersInfoW, WS_CAPTION,
     WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::BOOL;
@@ -1417,6 +1418,29 @@ pub fn refresh_parent(parent: HWND) {
         if !parent.is_invalid() && IsWindow(Some(parent)).as_bool() {
             let _ = InvalidateRect(Some(parent), None, true);
         }
+    }
+}
+
+/// 还原并重绘 Windows 桌面静态壁纸(对应 Lively `RefreshDesktop`):
+/// - raised desktop(`WS_EX_NOREDIRECTIONBITMAP`):仅重绘 `Progman` 与其子 `WorkerW`,
+///   不发 `SPI_SETDESKWALLPAPER`,避免 shell 销毁子 `WorkerW`;
+/// - 经典布局:调用 `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` 通知 shell 重绘原壁纸。
+pub fn refresh_desktop() {
+    unsafe {
+        let progman = find_progman();
+        if !progman.is_invalid() && IsWindow(Some(progman)).as_bool() {
+            let raised =
+                (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+            let _ = InvalidateRect(Some(progman), None, true);
+            if raised {
+                let ww = shell_workerw_child(progman);
+                if !ww.is_invalid() && IsWindow(Some(ww)).as_bool() {
+                    let _ = InvalidateRect(Some(ww), None, true);
+                }
+                return;
+            }
+        }
+        let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, SPIF_UPDATEINIFILE);
     }
 }
 

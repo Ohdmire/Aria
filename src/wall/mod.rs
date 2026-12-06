@@ -2628,7 +2628,9 @@ impl WallApp {
     /// 丢弃窗口与 GPU 会话,回到桌面空闲态。
     fn destroy_state(&mut self) {
         self.sb_layer = None;
-        self.surf = None;
+        if let Some(mut surf) = self.surf.take() {
+            surf.detach_surface();
+        }
         self.scene = None;
         self.game = None;
         self.atlas = None;
@@ -2636,7 +2638,15 @@ impl WallApp {
         self.skin = None;
         self.source = None;
         self.window = None;
-        self.host = None;
+        #[cfg(windows)]
+        if let Some(host) = self.host.take() {
+            win::refresh_parent(host.parent);
+            win::refresh_desktop();
+        }
+        #[cfg(not(windows))]
+        {
+            self.host = None;
+        }
         self.audio_path = None;
         self.hs_events = Vec::new();
         self.hs_sounds = HashMap::new();
