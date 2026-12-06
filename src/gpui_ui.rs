@@ -459,55 +459,99 @@ enum SliderKind {
     StarMax,
 }
 
-/// 队列拖动时跟随光标的半透明预览卡片。
+/// 队列拖动时跟随光标的浮动预览卡片。
 struct DragPreview {
     title: String,
     artist: String,
     cover: Option<Arc<gpui::Image>>,
+    /// 源队列行号(1 起),方便拖动时随时对照原位置。
+    origin_num: usize,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // 与行同高:拖动把手撑满整行后,ghost 的锚点就是行左上角,
-        // 起点时刚好盖住原行,移动时与行网格保持对齐(不再纵向偏移)。
+        let p = pal();
+        // 外层保持与行同高(QUEUE_ROW_H),让 GPUI 的 cursor_offset.y 与原行精确对齐;
+        // 内层卡片略收窄、略矮(68px),四周留出呼吸间隙,起拖瞬间即可清楚看到下方高亮的原位/插入槽。
+        // 最左侧对齐 16px 的 "⠿" 把手,光标横向紧贴把手不跳变。
         div()
-            .w(px(360.0))
             .h(px(QUEUE_ROW_H))
             .flex()
-            .flex_row()
             .items_center()
-            .gap_3()
-            .px_3()
-            .rounded_lg()
-            .bg(gpui::rgba(0x2a2f3aff))
-            .border_1()
-            .border_color(rgb(pal().accent))
-            .opacity(0.9)
             .child(
                 div()
-                    .w(px(48.0))
-                    .h(px(48.0))
-                    .flex_none()
-                    .rounded_md()
-                    .overflow_hidden()
-                    .child(match &self.cover {
-                        Some(img) => gpui::img(gpui::ImageSource::Image(img.clone()))
-                            .w_full()
-                            .h_full()
-                            .object_fit(gpui::ObjectFit::Cover)
-                            .into_any_element(),
-                        None => div().size_full().bg(rgb(pal().line2)).into_any_element(),
-                    }),
-            )
-            .child(
-                div()
+                    .w(px(340.0))
+                    .h(px(68.0))
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .child(div().text_sm().child(self.title.clone()))
-                    .child(div().text_xs().text_color(rgb(pal().dim)).child(self.artist.clone())),
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .pr_3()
+                    .rounded_lg()
+                    .bg(rgb(p.panel))
+                    .border_2()
+                    .border_color(rgb(p.accent))
+                    .opacity(0.92)
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(p.accent))
+                            .child("⠿"),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .flex_none()
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(match &self.cover {
+                                Some(img) => gpui::img(gpui::ImageSource::Image(img.clone()))
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(gpui::ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => div().size_full().bg(rgb(p.line2)).into_any_element(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(p.text))
+                                    .overflow_hidden()
+                                    .child(self.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.dim))
+                                    .overflow_hidden()
+                                    .child(self.artist.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(gpui::rgba((p.accent << 8) | 0x33))
+                            .text_xs()
+                            .text_color(rgb(p.text))
+                            .child(format!("#{}", self.origin_num)),
+                    ),
             )
     }
 }
@@ -538,15 +582,65 @@ fn shuffled_indices(rng: &mut u64, n: usize, avoid: Option<usize>) -> Vec<usize>
     order
 }
 
-/// 拖动落点换算:指针窗口 Y → 队列行号(0 起,夹到 [0, count-1])。
-/// `list_top` 是播放列表可视区顶部(窗口坐标),`scrolled` 是内容已向下
-/// 滚动的像素。行高固定,所以先减去列表顶、加回滚动量,再按行高取整。
-fn drag_slot(pointer_y: f32, list_top: f32, scrolled: f32, count: usize) -> usize {
+/// 固定行高虚拟列表的精确滚动像素:直接由 `logical_scroll_top` 换算,
+/// 避免 GPUI `scroll_px_offset_for_scrollbar()` 将未测量项高度记为 0 导致滚动后严重偏移。
+fn list_scrolled_px(item_ix: usize, offset_in_item: f32) -> f32 {
+    (item_ix as f32 * QUEUE_ROW_H + offset_in_item).max(0.0)
+}
+
+/// 拖动落点换算:以浮动预览卡片的**垂直中心**定位目标槽位(0 起,夹到 `[0, count-1]`)。
+/// `grab_y` 是起拖时光标相对行顶的偏移;用 `pointer_y - grab_y + QUEUE_ROW_H * 0.5`
+/// 代替裸指针 Y,无论抓在行顶、行中还是行底,卡片中心跨过相邻行边界即换位,消除偏移感。
+fn drag_slot(pointer_y: f32, grab_y: f32, list_top: f32, scrolled: f32, count: usize) -> usize {
     if count == 0 {
         return 0;
     }
-    let slot = ((pointer_y - list_top + scrolled) / QUEUE_ROW_H).floor();
+    let card_center_y = pointer_y - grab_y + QUEUE_ROW_H * 0.5;
+    let slot = ((card_center_y - list_top + scrolled) / QUEUE_ROW_H).floor();
     slot.clamp(0.0, (count - 1) as f32) as usize
+}
+
+/// 拖动排序时队列第 `i` 行的目标纵向让位偏移(px):
+/// - 向下拖(`src < target`):`(src, target]` 区间内各行上移一行(`-QUEUE_ROW_H`)
+/// - 向上拖(`src > target`):`[target, src)` 区间内各行下移一行(`+QUEUE_ROW_H`)
+/// - 其余行与被拖行本身保持 `0.0`。
+fn drag_row_target_y(i: usize, src: usize, target: usize) -> f32 {
+    if src < target && i > src && i <= target {
+        -QUEUE_ROW_H
+    } else if src > target && i >= target && i < src {
+        QUEUE_ROW_H
+    } else {
+        0.0
+    }
+}
+
+/// 帧率无关指数阻尼步进:返回 `(新值, 是否仍在运动)`。
+fn damp_step(cur: f32, target: f32, alpha: f32) -> (f32, bool) {
+    let diff = target - cur;
+    if diff.abs() < 0.35 || alpha >= 1.0 {
+        (target, false)
+    } else {
+        (cur + diff * alpha, true)
+    }
+}
+
+/// 拖动靠近列表上下边缘时的自动滚动增量(px)。
+fn drag_edge_scroll_delta(pointer_y: f32, list_top: f32, view_h: f32, dt: f32) -> f32 {
+    const EDGE_ZONE: f32 = 44.0;
+    if view_h <= EDGE_ZONE * 2.0 || dt <= 0.0 {
+        return 0.0;
+    }
+    let dist_top = pointer_y - list_top;
+    if dist_top < EDGE_ZONE {
+        let f = ((EDGE_ZONE - dist_top.max(0.0)) / EDGE_ZONE).clamp(0.0, 1.0);
+        return -(90.0 + 420.0 * f * f) * dt;
+    }
+    let dist_bot = (list_top + view_h) - pointer_y;
+    if dist_bot < EDGE_ZONE {
+        let f = ((EDGE_ZONE - dist_bot.max(0.0)) / EDGE_ZONE).clamp(0.0, 1.0);
+        return (90.0 + 420.0 * f * f) * dt;
+    }
+    0.0
 }
 
 /// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一),再点同一位取消。
@@ -690,6 +784,16 @@ struct App {
     dragging: Option<usize>,
     /// 拖动让位预览的目标下标(落点)。
     drag_over: Option<usize>,
+    /// 起拖时光标相对行顶的纵向偏移(px),用于把落点锚在预览卡片中心。
+    drag_grab_y: f32,
+    /// 拖动中最近一次指针窗口 Y(供边缘自动滚动与滚轮时同步重算目标槽位)。
+    drag_pointer_y: Option<f32>,
+    /// 预览插入槽当前的内容纵向坐标(px),阻尼平滑追随 `drag_over * QUEUE_ROW_H`。
+    drag_slot_y: f32,
+    /// 队列各行当前平滑让位偏移(px);取消拖动时平滑回弹归零。
+    drag_row_offsets: HashMap<usize, f32>,
+    /// 上一帧拖动动画时间戳。
+    drag_anim_at: Option<Instant>,
     last_size: (f32, f32),
     /// 「重置窗口大小」按下后留给下一帧处理(按钮回调里拿不到 Window)。
     reset_window_pending: bool,
@@ -1004,6 +1108,11 @@ impl App {
             expanded: None,
             dragging: None,
             drag_over: None,
+            drag_grab_y: QUEUE_ROW_H * 0.5,
+            drag_pointer_y: None,
+            drag_slot_y: 0.0,
+            drag_row_offsets: HashMap::new(),
+            drag_anim_at: None,
             last_size: (0.0, 0.0),
             reset_window_pending: false,
             window_size_seq: 0,
@@ -2205,6 +2314,169 @@ impl App {
         self.save_queue();
     }
 
+    /// 播放列表当前的精确滚动像素(基于 `logical_scroll_top`,不受未测量项高度为 0 影响)。
+    fn queue_scrolled_px(&self) -> f32 {
+        let top = self.queue_list.logical_scroll_top();
+        list_scrolled_px(top.item_ix, f32::from(top.offset_in_item))
+    }
+
+    /// 播放列表可视区在窗口坐标系下的 `(top_y, height)`。
+    fn queue_viewport_y(&self, fallback_top: f32) -> (f32, f32) {
+        let vp = self.queue_list.viewport_bounds();
+        let h: f32 = vp.size.height.into();
+        if h > 0.0 {
+            (vp.origin.y.into(), h)
+        } else {
+            (fallback_top, 0.0)
+        }
+    }
+
+    fn start_queue_drag(&mut self, idx: usize, grab_y: f32) {
+        self.dragging = Some(idx);
+        self.drag_over = Some(idx);
+        self.drag_grab_y = grab_y.clamp(-QUEUE_ROW_H, QUEUE_ROW_H * 2.0);
+        self.drag_pointer_y = None;
+        self.drag_slot_y = idx as f32 * QUEUE_ROW_H;
+        self.drag_row_offsets.clear();
+        self.drag_anim_at = Some(Instant::now());
+    }
+
+    fn seed_drag_row_offsets(&mut self, src: usize, target: usize) {
+        let lo = src.min(target);
+        let hi = src.max(target);
+        for k in lo..=hi {
+            if k != src {
+                self.drag_row_offsets.entry(k).or_insert(0.0);
+            }
+        }
+    }
+
+    /// 拖动落位提交后立即清空动画状态(此时各行已在目标视觉位置,与重排后数组 1:1 吻合,无闪烁)。
+    fn finish_queue_drag(&mut self) {
+        self.dragging = None;
+        self.drag_over = None;
+        self.drag_pointer_y = None;
+        self.drag_row_offsets.clear();
+        self.drag_anim_at = None;
+    }
+
+    /// 拖动在列表外取消:保留让位偏移并触发平滑回弹复位(减弱动画时直接归零)。
+    fn cancel_queue_drag(&mut self) {
+        self.dragging = None;
+        self.drag_over = None;
+        self.drag_pointer_y = None;
+        if self.settings.reduce_anim || self.drag_row_offsets.is_empty() {
+            self.drag_row_offsets.clear();
+            self.drag_anim_at = None;
+        } else {
+            self.drag_anim_at = Some(Instant::now());
+        }
+    }
+
+    /// 推进一帧拖动动画(边缘自动滚动 + 预览插入槽阻尼追随 + 各行平滑让位/回弹)。
+    /// 返回 `true` 表示仍有动画/自动滚动在进行,需要请求下一动画帧。
+    fn step_drag_anim(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .drag_anim_at
+            .replace(now)
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        let alpha = if self.settings.reduce_anim {
+            1.0
+        } else {
+            1.0 - (-dt * 22.0).exp()
+        };
+        let mut keep_running = false;
+
+        if let (Some(src), Some(mut target)) = (self.dragging, self.drag_over) {
+            let count = self.queue.len();
+            if count == 0 || src >= count {
+                self.finish_queue_drag();
+                return false;
+            }
+            target = target.min(count - 1);
+
+            // 靠近上下边缘时平滑自动滚动列表,并同步重算目标槽位
+            if let Some(pointer_y) = self.drag_pointer_y {
+                let (list_top, view_h) = self.queue_viewport_y(0.0);
+                if view_h > 0.0 {
+                    let scrolled = self.queue_scrolled_px();
+                    let max_scroll = (count as f32 * QUEUE_ROW_H - view_h).max(0.0);
+                    let delta = drag_edge_scroll_delta(pointer_y, list_top, view_h, dt);
+                    let next_scroll = if delta.abs() > 0.0 && max_scroll > 0.5 {
+                        let next = (scrolled + delta).clamp(0.0, max_scroll);
+                        if (next - scrolled).abs() > 0.05 {
+                            let item_ix = ((next / QUEUE_ROW_H).floor() as usize).min(count - 1);
+                            let offset_in_item = (next - item_ix as f32 * QUEUE_ROW_H).max(0.0);
+                            self.queue_list.scroll_to(gpui::ListOffset {
+                                item_ix,
+                                offset_in_item: px(offset_in_item),
+                            });
+                            keep_running = true;
+                            next
+                        } else {
+                            scrolled
+                        }
+                    } else {
+                        scrolled
+                    };
+                    // 滚轮或边缘自动滚动后,即使用户没动鼠标也要刷新落点
+                    let recalculated =
+                        drag_slot(pointer_y, self.drag_grab_y, list_top, next_scroll, count);
+                    if recalculated != target {
+                        target = recalculated;
+                        self.drag_over = Some(target);
+                    }
+                }
+            }
+
+            let (next_slot_y, slot_moving) =
+                damp_step(self.drag_slot_y, target as f32 * QUEUE_ROW_H, alpha);
+            self.drag_slot_y = next_slot_y;
+            if slot_moving {
+                keep_running = true;
+            }
+
+            self.seed_drag_row_offsets(src, target);
+            self.drag_row_offsets.retain(|&i, cur| {
+                if i == src {
+                    return false;
+                }
+                let goal = drag_row_target_y(i, src, target);
+                let (next, moving) = damp_step(*cur, goal, alpha);
+                *cur = next;
+                if moving {
+                    keep_running = true;
+                }
+                goal != 0.0 || next.abs() >= 0.35
+            });
+
+            if !keep_running {
+                self.drag_anim_at = None;
+            }
+            return keep_running;
+        }
+
+        // 非拖动状态:若有取消拖动残留的让位偏移,平滑回弹归零
+        if self.drag_row_offsets.is_empty() {
+            self.drag_anim_at = None;
+            return false;
+        }
+        self.drag_row_offsets.retain(|_, cur| {
+            let (next, moving) = damp_step(*cur, 0.0, alpha);
+            *cur = next;
+            if moving {
+                keep_running = true;
+            }
+            next.abs() >= 0.35
+        });
+        if !keep_running {
+            self.drag_anim_at = None;
+        }
+        keep_running
+    }
+
     fn move_at(&mut self, i: usize, up: bool) {
         if up && i > 0 {
             self.queue.swap(i, i - 1);
@@ -3024,11 +3296,10 @@ impl App {
                 dirty = true;
             }
         }
-        // 拖动排序在列表外松手不会触发 on_drop:没有活动拖动就清掉让位预览,
-        // 否则行会一直保持半透明/错位状态。
+        // 拖动排序在列表外松手不会触发 on_drop:没有活动拖动就平滑回弹复位,
+        // 避免行停在半透明/错位状态。
         if self.dragging.is_some() && !cx.has_active_drag() {
-            self.dragging = None;
-            self.drag_over = None;
+            self.cancel_queue_drag();
             dirty = true;
         }
         if REPLACE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -3640,10 +3911,12 @@ impl Render for App {
         // 每帧都跑一次 poll:状态/进度/曲库结果当帧更新,不再靠 250ms 心跳
         // (以前那是 4Hz 的"人为帧率上限")。poll 自己只在真有变化时 notify。
         let _ = self.poll(cx);
-        // 只有在"正在播放"时才需要连续出帧(进度条用本地时钟插值)。
+        // 拖动排序平滑让位/预览槽位追随与边缘自动滚动:仅在动画进行中续帧,静止零开销。
+        let drag_anim = self.step_drag_anim();
+        // 只有在"正在播放"或拖动动画未收敛时才需要连续出帧。
         // 其余时间交给事件驱动:悬停动画由 AnimationElement 自己请求帧,
         // 不需要整页每帧重绘 —— 否则设置/关于页的悬停过渡会被挤掉帧。
-        if self.playing && !self.awaiting_start {
+        if (self.playing && !self.awaiting_start) || drag_anim {
             window.request_animation_frame();
         }
         // 窗口尺寸变化(放大/缩小)时强制重新测量列表,否则虚拟列表沿用旧的测量结果,
@@ -5762,315 +6035,300 @@ impl App {
             // 保位置:删掉一行不该把列表弹回最顶端
             Self::reset_list_keep_scroll(&self.queue_list, count);
         }
-        // 让位预览:队列数组不动,只按 (源, 落点) 生成一份显示顺序。
-        // 拖动中的目标位置由指针绝对坐标换算(见 on_drag_move),与行内容
-        // 重排无关,所以不会出现「越拖越偏」的反馈错位。
-        // 不拖动时不建这个 Vec(逐帧 O(n) 分配没有必要),直接用行号。
-        let drag_order: Option<Vec<usize>> = match (self.dragging, self.drag_over) {
-            (Some(s0), Some(o)) if s0 < count && o < count && s0 != o => {
-                let mut order: Vec<usize> = (0..count).collect();
-                let moved = order.remove(s0);
-                order.insert(o, moved);
-                Some(order)
-            }
-            _ => None,
-        };
-        let list = gpui::list(self.queue_list.clone(), move |ix, _w, cx| {
-            let i = match &drag_order {
-                Some(order) => order.get(ix).copied().unwrap_or(ix),
-                None => ix,
-            };
-            {
+        // 拖动排序采用「固定行序号 + 平滑纵向让位偏移」:
+        // - 行号始终与 `self.queue` 保持 1:1,不再瞬间改写显示数组导致内容跳变;
+        // - 被拖行留作透明占位,由 `list_box` 底层渲染平滑滑行的「预览插入槽」;
+        // - 其余行通过 `drag_row_offsets` 做阻尼平滑滑移,且离开原位后在原位叠一层
+        //   清晰的「原位标记」,确保起拖与移动全程都能一眼看清原位与目标位。
+        let list = gpui::list(self.queue_list.clone(), move |i, _w, cx| {
             let app = entity.read(cx);
-            {
-                {
-                    let Some(t) = app.queue.get(i) else {
-                        return div().into_any_element();
-                    };
-                    let set = app
-                        .lib
-                        .as_ref()
-                        .and_then(|l| app.set_idx.get(&t.set_id).and_then(|k| l.sets.get(*k)));
-                    // 标题/艺术家按「以 Unicode 显示」现挑:队列里存的是入队时的文本,
-                    // 直接用它的话切换开关不会生效。库里有这首就用库里的原名/unicode 名。
-                    let (row_title, row_artist) = match set {
-                        Some(st) => (
-                            pick_text(&st.title, &st.title_unicode, app.settings.display_unicode),
-                            pick_text(&st.artist, &st.artist_unicode, app.settings.display_unicode),
-                        ),
-                        None => (
-                            pick_text(&t.title, &t.title_u, app.settings.display_unicode),
-                            pick_text(&t.artist, &t.artist_u, app.settings.display_unicode),
-                        ),
-                    };
-                    let resolved = t
-                        .sha2
-                        .clone()
-                        .or_else(|| app.policy_pick(&t.set_id));
-                    let bm = set.and_then(|st| {
-                        resolved
-                            .as_ref()
-                            .and_then(|sha| st.beatmaps.iter().find(|b| &b.sha2 == sha))
-                    });
-                    // 未锁定难度时用该谱面集最高星级,避免显示成 ★—
-                    let star = bm.map(|b| b.star_rating).unwrap_or_else(|| {
-                        set.map(|st| {
-                            st.beatmaps
-                                .iter()
-                                .map(|b| b.star_rating)
-                                .fold(0.0, f64::max)
-                        })
-                        .unwrap_or(0.0)
-                    });
-                    let diff_name = bm.map(|b| b.name.clone()).unwrap_or_default();
-                    let dur_ms = bm
-                        .map(|b| b.length_ms)
-                        .filter(|v| *v > 0.0)
-                        .unwrap_or(t.length_ms);
-                    let cover = app.thumb_of(&t.set_id);
-                    let selected = app.selected.contains(&i);
-                    let playing = i == app.pos;
-                    let previewing = app.preview.as_ref().is_some_and(|(id, _)| id == &t.set_id);
-                    let e1 = entity.clone();
-                    let e2 = entity.clone();
-                    let e5 = entity.clone();
-                    let mods = t.mods;
-                    let sid_prev = t.set_id.clone();
-                    let sha_prev = t.sha2.clone();
-                    div()
-                        .id(gpui::ElementId::Name(format!("q{i}").into()))
-                        .relative()
-                        .w_full()
-                        .h(px(QUEUE_ROW_H))
-                        .overflow_hidden()
-                        .opacity(if app.dragging == Some(i) { 0.35 } else { 1.0 })
-                        .bg(if playing {
-                            rgb(pal().tint_play)
-                        } else if previewing {
-                            rgb(pal().tint_preview)
-                        } else if selected {
-                            rgb(pal().tint_preview)
-                        } else {
-                            rgb(pal().bg)
-                        })
-                        .hover(|st| st.bg(rgb(pal().row_hover)))
-                        .border_b_1()
-                        .border_color(rgb(pal().line2))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _w, cx| {
-                            let _ = e1.update(cx, |this, cx| {
-                                if this.select_mode {
-                                    if ev.modifiers.shift {
-                                        // Shift 连选:从上一个锚点选到当前
-                                        if let Some(a) = this.sel_anchor {
-                                            let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
-                                            for k in lo..=hi {
-                                                this.selected.insert(k);
-                                            }
-                                        } else {
-                                            this.selected.insert(i);
-                                            this.sel_anchor = Some(i);
-                                        }
-                                    } else {
-                                        if !this.selected.remove(&i) {
-                                            this.selected.insert(i);
-                                        }
-                                        this.sel_anchor = Some(i);
+            let Some(t) = app.queue.get(i) else {
+                return div().into_any_element();
+            };
+            // 被拖行在列表中保留精确高度的透明空槽,避免遮挡滑过的相邻行,
+            // 同时让底层平滑移动的预览插入槽自然透出。
+            if app.dragging == Some(i) {
+                return div()
+                    .id(gpui::ElementId::Name(format!("q{i}").into()))
+                    .w_full()
+                    .h(px(QUEUE_ROW_H))
+                    .into_any_element();
+            }
+            let set = app
+                .lib
+                .as_ref()
+                .and_then(|l| app.set_idx.get(&t.set_id).and_then(|k| l.sets.get(*k)));
+            // 标题/艺术家按「以 Unicode 显示」现挑:队列里存的是入队时的文本,
+            // 直接用它的话切换开关不会生效。库里有这首就用库里的原名/unicode 名。
+            let (row_title, row_artist) = match set {
+                Some(st) => (
+                    pick_text(&st.title, &st.title_unicode, app.settings.display_unicode),
+                    pick_text(&st.artist, &st.artist_unicode, app.settings.display_unicode),
+                ),
+                None => (
+                    pick_text(&t.title, &t.title_u, app.settings.display_unicode),
+                    pick_text(&t.artist, &t.artist_u, app.settings.display_unicode),
+                ),
+            };
+            let resolved = t
+                .sha2
+                .clone()
+                .or_else(|| app.policy_pick(&t.set_id));
+            let bm = set.and_then(|st| {
+                resolved
+                    .as_ref()
+                    .and_then(|sha| st.beatmaps.iter().find(|b| &b.sha2 == sha))
+            });
+            // 未锁定难度时用该谱面集最高星级,避免显示成 ★—
+            let star = bm.map(|b| b.star_rating).unwrap_or_else(|| {
+                set.map(|st| {
+                    st.beatmaps
+                        .iter()
+                        .map(|b| b.star_rating)
+                        .fold(0.0, f64::max)
+                })
+                .unwrap_or(0.0)
+            });
+            let diff_name = bm.map(|b| b.name.clone()).unwrap_or_default();
+            let dur_ms = bm
+                .map(|b| b.length_ms)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(t.length_ms);
+            let cover = app.thumb_of(&t.set_id);
+            let selected = app.selected.contains(&i);
+            let playing = i == app.pos;
+            let previewing = app.preview.as_ref().is_some_and(|(id, _)| id == &t.set_id);
+            let e1 = entity.clone();
+            let e2 = entity.clone();
+            let mods = t.mods;
+            let sid_prev = t.set_id.clone();
+            let sha_prev = t.sha2.clone();
+            let shift_y = app.drag_row_offsets.get(&i).copied().unwrap_or(0.0);
+            let is_dragging = app.dragging.is_some();
+            let mut row = div()
+                .id(gpui::ElementId::Name(format!("q{i}").into()))
+                .relative()
+                .top(px(shift_y))
+                .w_full()
+                .h(px(QUEUE_ROW_H))
+                .overflow_hidden()
+                .bg(if playing {
+                    rgb(pal().tint_play)
+                } else if previewing {
+                    rgb(pal().tint_preview)
+                } else if selected {
+                    rgb(pal().tint_preview)
+                } else {
+                    rgb(pal().bg)
+                })
+                .border_b_1()
+                .border_color(rgb(pal().line2))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3();
+            if !is_dragging {
+                row = row.hover(|st| st.bg(rgb(pal().row_hover)));
+            }
+            let row = row
+                .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _w, cx| {
+                    let _ = e1.update(cx, |this, cx| {
+                        if this.select_mode {
+                            if ev.modifiers.shift {
+                                // Shift 连选:从上一个锚点选到当前
+                                if let Some(a) = this.sel_anchor {
+                                    let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+                                    for k in lo..=hi {
+                                        this.selected.insert(k);
                                     }
-                                } else if ev.click_count >= 2 {
-                                    this.preview = None;
-                                    this.play_index(i);
                                 } else {
-                                    this.preview_set(&sid_prev, sha_prev.clone());
+                                    this.selected.insert(i);
+                                    this.sel_anchor = Some(i);
                                 }
-                                cx.notify();
-                            });
-                        })
-                        .on_mouse_down(gpui::MouseButton::Right, move |e: &gpui::MouseDownEvent, _w, cx| {
-                            let x: f32 = e.position.x.into();
-                            let y: f32 = e.position.y.into();
-                            let _ = e2.update(cx, |this, cx| {
-                                this.ctx_pos = (x, y);
-                                if this.select_mode {
-                                    // 多选:右键未选中的行先加入选中(资源管理器语义)
-                                    if !this.selected.contains(&i) {
-                                        this.selected.insert(i);
-                                    }
-                                    this.ctx_multi = true;
-                                    this.ctx = None;
-                                } else {
-                                    this.ctx_multi = false;
-                                    this.ctx = Some(i);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .on_drop::<usize>(move |src: &usize, _w, cx| {
-                            let src = *src;
-                            let _ = e5.update(cx, |this, cx| {
-                                // 落点用拖动换算出的目标(预览重排后行下标会变,不能用 i);
-                                // 源以拖动状态为准,避免陈旧载荷。
-                                let from = this.dragging.unwrap_or(src);
-                                let target = this.drag_over.unwrap_or(from);
-                                if !matches!(this.settings.play_mode, crate::playlist::PlayMode::Random | crate::playlist::PlayMode::Shuffle) {
-                                    this.move_to(from, target);
-                                }
-                                this.dragging = None;
-                                this.drag_over = None;
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .w(px(22.0))
-                                .flex_none()
-                                .text_sm()
-                                .text_color(rgb(pal().accent))
-                                .child(if selected { "☑" } else { "" }),
-                        )
-                        .child({
-                            // 多选模式下禁止拖动排序,否则会打乱已选中的条目;
-                            // 随机模式下顺序无意义,也不给拖。
-                            let can_drag = !app.select_mode
-                                && !matches!(app.settings.play_mode, crate::playlist::PlayMode::Random | crate::playlist::PlayMode::Shuffle);
-                            let mut handle = div()
-                                .id(gpui::ElementId::Name(format!("drag{i}").into()))
-                                .w(px(16.0))
-                                .h(px(QUEUE_ROW_H))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .text_sm()
-                                .text_color(rgb(pal().dim))
-                                .child(if can_drag { "⠿" } else { " " });
-                            if can_drag {
-                                handle = handle.cursor_pointer();
-                                handle.on_drag(i, {
-                                    let entity = entity.clone();
-                                    let title = pick_text(&t.title, &t.title_u, app.settings.display_unicode);
-                                    let artist = pick_text(&t.artist, &t.artist_u, app.settings.display_unicode);
-                                    let cover = app.thumb_of(&t.set_id);
-                                    // offset 用不到:让位目标由指针绝对坐标/行高换算,
-                                    // 这里只记下源下标与初始落点。
-                                    move |idx, _offset, _window, cx| {
-                                        let idx = *idx;
-                                        let _ = entity.update(cx, |this, cx| {
-                                            this.dragging = Some(idx);
-                                            this.drag_over = Some(idx);
-                                            cx.notify();
-                                        });
-                                        cx.new(|_| DragPreview {
-                                            title: title.clone(),
-                                            artist: artist.clone(),
-                                            cover: cover.clone(),
-                                        })
-                                    }
-                                })
                             } else {
-                                handle
+                                if !this.selected.remove(&i) {
+                                    this.selected.insert(i);
+                                }
+                                this.sel_anchor = Some(i);
+                            }
+                        } else if ev.click_count >= 2 {
+                            this.preview = None;
+                            this.play_index(i);
+                        } else {
+                            this.preview_set(&sid_prev, sha_prev.clone());
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(gpui::MouseButton::Right, move |e: &gpui::MouseDownEvent, _w, cx| {
+                    let x: f32 = e.position.x.into();
+                    let y: f32 = e.position.y.into();
+                    let _ = e2.update(cx, |this, cx| {
+                        this.ctx_pos = (x, y);
+                        if this.select_mode {
+                            // 多选:右键未选中的行先加入选中(资源管理器语义)
+                            if !this.selected.contains(&i) {
+                                this.selected.insert(i);
+                            }
+                            this.ctx_multi = true;
+                            this.ctx = None;
+                        } else {
+                            this.ctx_multi = false;
+                            this.ctx = Some(i);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .w(px(22.0))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(rgb(pal().accent))
+                        .child(if selected { "☑" } else { "" }),
+                )
+                .child({
+                    // 多选模式下禁止拖动排序,否则会打乱已选中的条目;
+                    // 随机模式下顺序无意义,也不给拖。
+                    let can_drag = !app.select_mode
+                        && !matches!(app.settings.play_mode, crate::playlist::PlayMode::Random | crate::playlist::PlayMode::Shuffle);
+                    let mut handle = div()
+                        .id(gpui::ElementId::Name(format!("drag{i}").into()))
+                        .w(px(16.0))
+                        .h(px(QUEUE_ROW_H))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .text_sm()
+                        .text_color(rgb(pal().dim))
+                        .child(if can_drag { "⠿" } else { " " });
+                    if can_drag {
+                        handle = handle.cursor_pointer();
+                        handle.on_drag(i, {
+                            let entity = entity.clone();
+                            let title = row_title.clone();
+                            let artist = row_artist.clone();
+                            let cover = cover.clone();
+                            move |idx, offset, _window, cx| {
+                                let idx = *idx;
+                                let grab_y: f32 = offset.y.into();
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.start_queue_drag(idx, grab_y);
+                                    cx.notify();
+                                });
+                                cx.new(|_| DragPreview {
+                                    title: title.clone(),
+                                    artist: artist.clone(),
+                                    cover: cover.clone(),
+                                    origin_num: idx + 1,
+                                })
                             }
                         })
+                    } else {
+                        handle
+                    }
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(52.0))
+                        .h(px(52.0))
+                        .overflow_hidden()
+                        .rounded_md()
+                        .child(match cover {
+                            Some(img) => gpui::img(gpui::ImageSource::Image(img))
+                                .w_full()
+                                .h_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                                .rounded_md()
+                                .into_any_element(),
+                            None => div()
+                                .w_full()
+                                .h_full()
+                                .rounded_md()
+                                .bg(rgb(pal().line2))
+                                .into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(if playing { rgb(pal().accent) } else { rgb(pal().dim) })
+                        // 正在播的那行用实心圆点标记(不用 emoji 三角)
+                        .child(if playing { "●".to_string() } else { format!("{}", i + 1) }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .child(
                             div()
-                                .flex_none()
-                                .w(px(52.0))
-                                .h(px(52.0))
-                                .overflow_hidden()
-                                .rounded_md()
-                                .child(match cover {
-                                    Some(img) => gpui::img(gpui::ImageSource::Image(img))
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(gpui::ObjectFit::Cover)
-                                        .rounded_md()
-                                        .into_any_element(),
-                                    None => div()
-                                        .w_full()
-                                        .h_full()
-                                        .rounded_md()
-                                        .bg(rgb(pal().line2))
-                                        .into_any_element(),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .overflow_hidden()
+                                        .min_w(px(0.0))
+                                        .child(if row_title.is_empty() { "…".to_string() } else { row_title.clone() }),
+                                )
+                                .child(star_badge(star))
+                                .children(if mods != 0 {
+                                    Some(
+                                        div()
+                                            .px_1()
+                                            .rounded_md()
+                                            .bg(rgb(pal().mod_bg))
+                                            .text_xs()
+                                            .text_color(rgb(pal().mod_fg))
+                                            .child(mods_label(mods)),
+                                    )
+                                } else {
+                                    None
                                 }),
                         )
                         .child(
                             div()
-                                .w(px(34.0))
-                                .flex_none()
                                 .text_sm()
-                                .text_color(if playing { rgb(pal().accent) } else { rgb(pal().dim) })
-                                // 正在播的那行用实心圆点标记(不用 emoji 三角)
-                                .child(if playing { "●".to_string() } else { format!("{}", i + 1) }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .flex_1()
-                                .min_w(px(0.0))
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .overflow_hidden()
-                                                .min_w(px(0.0))
-                                                .child(if row_title.is_empty() { "…".to_string() } else { row_title.clone() }),
-                                        )
-                                        .child(star_badge(star))
-                                        .children(if mods != 0 {
-                                            Some(
-                                                div()
-                                                    .px_1()
-                                                    .rounded_md()
-                                                    .bg(rgb(pal().mod_bg))
-                                                    .text_xs()
-                                                    .text_color(rgb(pal().mod_fg))
-                                                    .child(mods_label(mods)),
-                                            )
-                                        } else {
-                                            None
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .overflow_hidden()
-                                        .text_color(rgb(pal().dim))
-                                        .child({
-                                            let mut sub = if row_artist.is_empty() {
-                                                crate::t!("library.loading").to_string()
-                                            } else {
-                                                row_artist.clone()
-                                            };
-                                            if !diff_name.is_empty() {
-                                                sub.push_str(" · ");
-                                                sub.push_str(&diff_name);
-                                            }
-                                            sub
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(56.0))
-                                .flex_none()
-                                .text_xs()
                                 .text_color(rgb(pal().dim))
-                                .child(fmt_ms(dur_ms)),
-                        )
-                        .into_any_element()
-                }
-            }
-            }
+                                .child({
+                                    let mut sub = if row_artist.is_empty() {
+                                        crate::t!("library.loading").to_string()
+                                    } else {
+                                        row_artist.clone()
+                                    };
+                                    if !diff_name.is_empty() {
+                                        sub.push_str(" · ");
+                                        sub.push_str(&diff_name);
+                                    }
+                                    sub
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(pal().dim))
+                        .child(fmt_ms(dur_ms)),
+                );
+            // 外层槽位不裁切纵向溢出,让内层行卡可以平滑跨行滑移(视口裁切由 list 统一完成)。
+            div()
+                .relative()
+                .w_full()
+                .h(px(QUEUE_ROW_H))
+                .child(row)
+                .into_any_element()
         })
         .px_2()
         // 右侧给滚动条留位置(轨道 10px + 2px 边距),否则「✕」会被它盖住
@@ -6078,32 +6336,213 @@ impl App {
         .w_full()
         .h_full()
         .min_h(px(0.0));
+
+        // 拖动中的两层视觉提示(坐标与 `queue_list.logical_scroll_top` 精确同轴):
+        // 1. 底层「预览插入槽」:随 `drag_slot_y` 阻尼平滑滑入相邻行让出的空档,显示淡化预览与 `#源 → #目标`;
+        // 2. 顶层「原位标记」:拖离原位后留在 `src * QUEUE_ROW_H` 处(左侧高亮竖条 + 淡边框 + `#源` 徽标),
+        //    随时看清歌曲原本在哪个位置,且不遮挡已滑入该位的行内容。
+        let scrolled = self.queue_scrolled_px();
+        let drag_slot_overlay = match (self.dragging, self.drag_over) {
+            (Some(src), Some(target)) if src < count && target < count => {
+                let t = &self.queue[src];
+                let set = self
+                    .lib
+                    .as_ref()
+                    .and_then(|l| self.set_idx.get(&t.set_id).and_then(|k| l.sets.get(*k)));
+                let (ghost_title, ghost_artist) = match set {
+                    Some(st) => (
+                        pick_text(&st.title, &st.title_unicode, self.settings.display_unicode),
+                        pick_text(&st.artist, &st.artist_unicode, self.settings.display_unicode),
+                    ),
+                    None => (
+                        pick_text(&t.title, &t.title_u, self.settings.display_unicode),
+                        pick_text(&t.artist, &t.artist_u, self.settings.display_unicode),
+                    ),
+                };
+                let ghost_cover = self.thumb_of(&t.set_id);
+                let p = pal();
+                let slot_bg = lerp_rgb(p.bg, p.accent, 0.14);
+                let badge = if src == target {
+                    format!("#{}", src + 1)
+                } else {
+                    format!("#{} → #{}", src + 1, target + 1)
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .right(px(18.0))
+                        .top(px(self.drag_slot_y - scrolled))
+                        .h(px(QUEUE_ROW_H))
+                        .py(px(4.0))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_lg()
+                                .bg(rgb(slot_bg))
+                                .border_2()
+                                .border_color(rgb(p.accent))
+                                .px_3()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(44.0))
+                                        .h(px(44.0))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .opacity(0.55)
+                                        .child(match ghost_cover {
+                                            Some(img) => gpui::img(gpui::ImageSource::Image(img))
+                                                .w_full()
+                                                .h_full()
+                                                .object_fit(gpui::ObjectFit::Cover)
+                                                .into_any_element(),
+                                            None => div().size_full().bg(rgb(p.line2)).into_any_element(),
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .opacity(0.65)
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(p.text))
+                                                .overflow_hidden()
+                                                .child(if ghost_title.is_empty() { "…".to_string() } else { ghost_title }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(p.dim))
+                                                .overflow_hidden()
+                                                .child(ghost_artist),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded_md()
+                                        .bg(rgb(p.accent))
+                                        .text_xs()
+                                        .text_color(rgb(0xffffff))
+                                        .child(badge),
+                                ),
+                        ),
+                )
+            }
+            _ => None,
+        };
+        let drag_origin_marker = match (self.dragging, self.drag_over) {
+            (Some(src), Some(target)) if src < count && target < count && src != target => {
+                let p = pal();
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .right(px(18.0))
+                        .top(px(src as f32 * QUEUE_ROW_H - scrolled))
+                        .h(px(QUEUE_ROW_H))
+                        .py(px(3.0))
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(gpui::rgba((p.accent << 8) | 0x66))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(6.0))
+                                        .bottom(px(6.0))
+                                        .w(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgb(p.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(8.0))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_md()
+                                        .bg(gpui::rgba((p.panel << 8) | 0xdc))
+                                        .border_1()
+                                        .border_color(gpui::rgba((p.accent << 8) | 0x88))
+                                        .text_xs()
+                                        .text_color(rgb(p.text))
+                                        .child(format!("#{}", src + 1)),
+                                ),
+                        ),
+                )
+            }
+            _ => None,
+        };
+
         let list_box = div()
+            .id("queue-list-box")
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
+            .overflow_hidden()
             .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
             .on_drag_move::<usize>(cx.listener(|this, e: &gpui::DragMoveEvent<usize>, _w, cx| {
                 let src = *e.drag(cx);
                 let n = this.queue.len();
-                if n == 0 {
+                if n == 0 || src >= n {
                     return;
                 }
-                // 指针绝对坐标 → 列表内容坐标:减去列表顶,再加回滚动偏移。
-                // 行高固定,取整就是指针下的行号;夹到 [0, n-1] 即落点。
-                let top: f32 = e.bounds.origin.y.into();
-                let y: f32 = e.event.position.y.into();
-                let scrolled: f32 = (-this.queue_list.scroll_px_offset_for_scrollbar().y).into();
-                let target = drag_slot(y, top, scrolled, n);
-                if this.dragging != Some(src) || this.drag_over != Some(target) {
-                    this.dragging = Some(src);
+                let fallback_top: f32 = e.bounds.origin.y.into();
+                let (list_top, view_h) = this.queue_viewport_y(fallback_top);
+                let pointer_y: f32 = e.event.position.y.into();
+                let scrolled = this.queue_scrolled_px();
+                if this.dragging != Some(src) {
+                    this.start_queue_drag(src, QUEUE_ROW_H * 0.5);
+                }
+                this.drag_pointer_y = Some(pointer_y);
+                let target = drag_slot(pointer_y, this.drag_grab_y, list_top, scrolled, n);
+                let near_edge = drag_edge_scroll_delta(pointer_y, list_top, view_h, 1.0 / 60.0).abs() > 0.0;
+                if this.drag_over != Some(target) {
                     this.drag_over = Some(target);
+                    this.seed_drag_row_offsets(src, target);
+                    this.drag_anim_at.get_or_insert_with(Instant::now);
+                    cx.notify();
+                } else if near_edge && this.drag_anim_at.is_none() {
+                    this.drag_anim_at = Some(Instant::now());
                     cx.notify();
                 }
             }))
+            .on_drop::<usize>(cx.listener(|this, src: &usize, _w, cx| {
+                // 挂在 list_box 上确保落在任意行、空档或边距都能可靠提交排序
+                let from = this.dragging.unwrap_or(*src);
+                let target = this.drag_over.unwrap_or(from);
+                if !matches!(
+                    this.settings.play_mode,
+                    crate::playlist::PlayMode::Random | crate::playlist::PlayMode::Shuffle
+                ) {
+                    this.move_to(from, target);
+                }
+                this.finish_queue_drag();
+                cx.notify();
+            }))
+            .children(drag_slot_overlay)
             .child(list)
+            .children(drag_origin_marker)
             .child(self.list_scrollbar(&self.queue_list, "queue", cx))
             .children(if self.queue.is_empty() {
                 Some(
@@ -9308,23 +9747,65 @@ pub fn run() {
 mod drag_slot_tests {
     use super::*;
 
-    /// 指针 → 行号:边界、滚动、越界夹紧。拖动错位就栽在这套换算上。
+    /// 指针 → 槽位:基于卡片中心(`grab_y`)、精确滚动(`logical_scroll_top`)与越界夹紧。
     #[test]
     fn pointer_maps_to_visible_row() {
         let top = 100.0;
-        // 无滚动:行边界 100 / 184 / 268 …
-        assert_eq!(drag_slot(100.0, top, 0.0, 5), 0);
-        assert_eq!(drag_slot(183.9, top, 0.0, 5), 0);
-        assert_eq!(drag_slot(184.0, top, 0.0, 5), 1);
-        assert_eq!(drag_slot(268.0, top, 0.0, 5), 2);
-        // 滚动 2 行:可视区第一行是队列第 2 行
-        assert_eq!(drag_slot(100.0, top, 2.0 * QUEUE_ROW_H, 5), 2);
-        assert_eq!(drag_slot(100.0 + QUEUE_ROW_H, top, 2.0 * QUEUE_ROW_H, 5), 3);
+        let mid = QUEUE_ROW_H * 0.5;
+        // 从行中抓起:无滚动时行边界 100 / 184 / 268 …
+        assert_eq!(drag_slot(100.0, mid, top, 0.0, 5), 0);
+        assert_eq!(drag_slot(183.9, mid, top, 0.0, 5), 0);
+        assert_eq!(drag_slot(184.0, mid, top, 0.0, 5), 1);
+        assert_eq!(drag_slot(268.0, mid, top, 0.0, 5), 2);
+        // 抓在行底(grab_y=76)时,卡片中心在 pointer_y - 34,轻动 10px 不会提前跳槽;
+        // 下移刚好半行(42px)才切到下一行
+        let grab_bottom = 76.0;
+        assert_eq!(drag_slot(top + grab_bottom, grab_bottom, top, 0.0, 5), 0);
+        assert_eq!(drag_slot(top + grab_bottom + 41.0, grab_bottom, top, 0.0, 5), 0);
+        assert_eq!(drag_slot(top + grab_bottom + 42.0, grab_bottom, top, 0.0, 5), 1);
+        // 滚动到第 50 行(即使前面全是未测量项,`list_scrolled_px` 依然精确)
+        let scrolled = list_scrolled_px(50, 12.0);
+        assert_eq!(scrolled, 50.0 * QUEUE_ROW_H + 12.0);
+        // 第 50 行顶部被裁 12px,其中心在 top + 30;抓在中点时应精确落回第 50 行
+        assert_eq!(drag_slot(top + 30.0, mid, top, scrolled, 100), 50);
+        assert_eq!(drag_slot(top + 30.0 + QUEUE_ROW_H, mid, top, scrolled, 100), 51);
         // 拖出列表上下边界:夹到首/尾
-        assert_eq!(drag_slot(0.0, top, 0.0, 5), 0);
-        assert_eq!(drag_slot(10_000.0, top, 0.0, 5), 4);
+        assert_eq!(drag_slot(0.0, mid, top, 0.0, 5), 0);
+        assert_eq!(drag_slot(10_000.0, mid, top, 0.0, 5), 4);
         // 空列表不 panic
-        assert_eq!(drag_slot(150.0, top, 0.0, 0), 0);
+        assert_eq!(drag_slot(150.0, mid, top, 0.0, 0), 0);
+    }
+
+    #[test]
+    fn drag_row_targets_and_damping_converge_cleanly() {
+        // 向下拖:2 → 5,行 3/4/5 上移一行,其余不动
+        assert_eq!(drag_row_target_y(1, 2, 5), 0.0);
+        assert_eq!(drag_row_target_y(2, 2, 5), 0.0);
+        assert_eq!(drag_row_target_y(3, 2, 5), -QUEUE_ROW_H);
+        assert_eq!(drag_row_target_y(5, 2, 5), -QUEUE_ROW_H);
+        assert_eq!(drag_row_target_y(6, 2, 5), 0.0);
+        // 向上拖:5 → 2,行 2/3/4 下移一行,其余不动
+        assert_eq!(drag_row_target_y(1, 5, 2), 0.0);
+        assert_eq!(drag_row_target_y(2, 5, 2), QUEUE_ROW_H);
+        assert_eq!(drag_row_target_y(4, 5, 2), QUEUE_ROW_H);
+        assert_eq!(drag_row_target_y(5, 5, 2), 0.0);
+        // 指数阻尼在若干步内收敛并停止
+        let mut y = 0.0;
+        let mut steps = 0;
+        loop {
+            let (next, moving) = damp_step(y, QUEUE_ROW_H, 0.3);
+            y = next;
+            steps += 1;
+            if !moving {
+                break;
+            }
+            assert!(steps < 60, "阻尼动画应快速收敛");
+        }
+        assert_eq!(y, QUEUE_ROW_H);
+        // 边缘自动滚动方向正确
+        assert!(drag_edge_scroll_delta(110.0, 100.0, 400.0, 0.016) < 0.0);
+        assert_eq!(drag_edge_scroll_delta(300.0, 100.0, 400.0, 0.016), 0.0);
+        assert!(drag_edge_scroll_delta(490.0, 100.0, 400.0, 0.016) > 0.0);
     }
 
     /// 滚动条滑块位置:gpui 的 offset 是负值,顶部 0 / 底部 -max。
