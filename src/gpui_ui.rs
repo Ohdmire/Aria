@@ -162,6 +162,10 @@ const GOLD: u32 = 0xe0c060;
 
 /// 播放列表行高:虚拟列表测量、拖动换算、滚动定位统一用这个值。
 const QUEUE_ROW_H: f32 = 84.0;
+/// 曲库谱面行高(与 `lib_row_el` `.h(px(LIB_ROW_H))` 一致)。
+const LIB_ROW_H: f32 = 84.0;
+/// 曲库展开难度块尚未被 GPUI 测量时的默认估算高度。
+const LIB_CHIPS_FALLBACK_H: f32 = 56.0;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -592,6 +596,116 @@ fn list_scrolled_px(item_ix: usize, offset_in_item: f32) -> f32 {
     (item_ix as f32 * QUEUE_ROW_H + offset_in_item).max(0.0)
 }
 
+/// 虚拟列表 `O(1)` 几何映射:已知固定行高(加至多 1 个变高特殊项,如曲库展开的难度块),
+/// 在不触发 GPUI 预测量全部行(`O(N)`)的前提下,把逻辑索引与像素偏移精确互转,
+/// 避免 `ListState::max_offset_for_scrollbar` 把未测量项记为 `0px` 导致无法一次拉到底。
+#[derive(Clone, Copy, Debug)]
+struct VirtualListGeom {
+    item_count: usize,
+    row_h: f32,
+    special: Option<(usize, f32)>,
+}
+
+impl VirtualListGeom {
+    fn valid_special(&self) -> Option<(usize, f32)> {
+        self.special
+            .filter(|(six, _)| *six < self.item_count)
+            .map(|(six, sh)| (six, sh.max(0.0)))
+    }
+
+    fn total_height(&self) -> f32 {
+        if self.item_count == 0 {
+            return 0.0;
+        }
+        if let Some((_, sh)) = self.valid_special() {
+            (self.item_count - 1) as f32 * self.row_h + sh
+        } else {
+            self.item_count as f32 * self.row_h
+        }
+    }
+
+    fn max_scroll(&self, view_h: f32) -> f32 {
+        (self.total_height() - view_h.max(0.0)).max(0.0)
+    }
+
+    fn offset_to_px(&self, item_ix: usize, offset_in_item: f32) -> f32 {
+        if self.item_count == 0 {
+            return 0.0;
+        }
+        if item_ix >= self.item_count {
+            return self.total_height();
+        }
+        let base = match self.valid_special() {
+            Some((six, sh)) if item_ix > six => (item_ix - 1) as f32 * self.row_h + sh,
+            _ => item_ix as f32 * self.row_h,
+        };
+        (base + offset_in_item).max(0.0)
+    }
+
+    fn px_to_offset(&self, target_px: f32) -> (usize, f32) {
+        if self.item_count == 0 {
+            return (0, 0.0);
+        }
+        let y = target_px.clamp(0.0, self.total_height());
+        if let Some((six, sh)) = self.valid_special() {
+            let special_top = six as f32 * self.row_h;
+            let special_bottom = special_top + sh;
+            if y < special_top {
+                let ix = ((y / self.row_h).floor() as usize).min(six.saturating_sub(1));
+                (ix, (y - ix as f32 * self.row_h).max(0.0))
+            } else if y < special_bottom || six + 1 >= self.item_count {
+                (six, (y - special_top).clamp(0.0, sh))
+            } else {
+                let after_y = y - special_bottom;
+                let rel_ix = (after_y / self.row_h).floor() as usize;
+                let ix = (six + 1 + rel_ix).min(self.item_count - 1);
+                let item_top = special_bottom + (ix - (six + 1)) as f32 * self.row_h;
+                (ix, (y - item_top).clamp(0.0, self.row_h))
+            }
+        } else {
+            let ix = ((y / self.row_h).floor() as usize).min(self.item_count - 1);
+            let item_top = ix as f32 * self.row_h;
+            (ix, (y - item_top).clamp(0.0, self.row_h))
+        }
+    }
+}
+
+/// 拖动虚拟列表滚动条时的 `O(1)` 跳转:直接映射到目标 `(item_ix, offset_in_item)` 并调用 `scroll_to`,
+/// 贴底(`f >= 0.9999`)直接定位到 `item_count` 交由 GPUI `layout_items` 从最后一项向上补满视口。
+fn seek_virtual_list(
+    state: &gpui::ListState,
+    geom: VirtualListGeom,
+    track_top: f32,
+    track_h: f32,
+    pointer_y: f32,
+) {
+    let view: f32 = state.viewport_bounds().size.height.into();
+    let max = geom.max_scroll(view);
+    if view <= 0.5 || max <= 0.5 || geom.item_count == 0 {
+        return;
+    }
+    let r = (view / (view + max)).clamp(0.08, 1.0);
+    let thumb_h = track_h * r;
+    let rel = (pointer_y - track_top - thumb_h / 2.0).clamp(0.0, (track_h - thumb_h).max(0.0));
+    let f = if track_h - thumb_h > 0.0 {
+        rel / (track_h - thumb_h)
+    } else {
+        0.0
+    };
+    if f >= 0.9999 {
+        state.scroll_to(gpui::ListOffset {
+            item_ix: geom.item_count,
+            offset_in_item: px(0.0),
+        });
+    } else {
+        let (item_ix, offset_in_item) = geom.px_to_offset(f * max);
+        state.scroll_to(gpui::ListOffset {
+            item_ix,
+            offset_in_item: px(offset_in_item),
+        });
+    }
+}
+
 /// 拖动落点换算:以浮动预览卡片的**垂直中心**定位目标槽位(0 起,夹到 `[0, count-1]`)。
 /// `grab_y` 是起拖时光标相对行顶的偏移;用 `pointer_y - grab_y + QUEUE_ROW_H * 0.5`
 /// 代替裸指针 Y,无论抓在行顶、行中还是行底,卡片中心跨过相邻行边界即换位,消除偏移感。
@@ -857,6 +971,8 @@ struct App {
     /// 展开的谱面集在 `rows` 里的下标(虚拟列表用它把 ix 映射成"行/难度块"),
     /// 只在 rows 或 expanded 变化时更新,不逐帧算。
     expanded_row: Option<usize>,
+    /// 最近一次测得的曲库展开难度块高度(px),供 `lib_list_geom` 做精确滚动条映射。
+    lib_chips_h: std::cell::Cell<f32>,
     /// 当前鼠标悬停在哪条自绘滚动条上(同一时刻只可能有一条),驱动宽度/配色动画。
     sb_hover: std::cell::Cell<Option<&'static str>>,
     /// 拖动中指针滑出滚动条时先"粘住"高亮,松手后再清。
@@ -1166,6 +1282,7 @@ impl App {
             lib_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(300.0)),
             queue_scroll: gpui::UniformListScrollHandle::default(),
             expanded_row: None,
+            lib_chips_h: std::cell::Cell::new(LIB_CHIPS_FALLBACK_H),
             sb_hover: std::cell::Cell::new(None),
             sb_sticky: std::cell::Cell::new(None),
             probe_lazer_root: None,
@@ -2841,11 +2958,21 @@ impl App {
             }
             "offset" => {
                 self.settings.audio_offset_ms = (self.settings.audio_offset_ms + 5.0 * dir).clamp(-200.0, 200.0);
-                self.send(json!({"cmd": "set_offset", "ms": self.settings.audio_offset_ms}));
+                let eff = self
+                    .playing_track
+                    .as_ref()
+                    .map(|(id, _, _)| self.settings.effective_for(id).audio_offset_ms)
+                    .unwrap_or(self.settings.audio_offset_ms);
+                self.send(json!({"cmd": "set_offset", "ms": eff}));
             }
             "bg_opacity" => {
                 self.settings.bg_opacity = (self.settings.bg_opacity + 0.05 * dir).clamp(0.0, 1.0);
-                self.send(json!({"cmd": "set_bg_opacity", "v": self.settings.bg_opacity}));
+                let eff = self
+                    .playing_track
+                    .as_ref()
+                    .map(|(id, _, _)| self.settings.effective_for(id).bg_opacity)
+                    .unwrap_or(self.settings.bg_opacity);
+                self.send(json!({"cmd": "set_bg_opacity", "v": eff}));
             }
             "cursor_size" => {
                 self.settings.cursor_size = (self.settings.cursor_size + 0.05 * dir).clamp(0.1, 2.0);
@@ -2957,14 +3084,12 @@ impl App {
                 .overrides
                 .as_ref()
                 .and_then(|ed| ed.ov.audio_offset_ms)
-                .map(f64::from)
-                .unwrap_or(0.0),
+                .unwrap_or(self.settings.audio_offset_ms) as f64,
             "ov_bg" => self
                 .overrides
                 .as_ref()
                 .and_then(|ed| ed.ov.bg_opacity)
-                .map(f64::from)
-                .unwrap_or(0.7),
+                .unwrap_or(self.settings.bg_opacity) as f64,
             _ => 0.0,
         }
     }
@@ -2997,11 +3122,21 @@ impl App {
             }
             "offset" => {
                 self.settings.audio_offset_ms = v.clamp(-200.0, 200.0) as f32;
-                self.send(json!({"cmd": "set_offset", "ms": self.settings.audio_offset_ms}));
+                let eff = self
+                    .playing_track
+                    .as_ref()
+                    .map(|(id, _, _)| self.settings.effective_for(id).audio_offset_ms)
+                    .unwrap_or(self.settings.audio_offset_ms);
+                self.send(json!({"cmd": "set_offset", "ms": eff}));
             }
             "bg_opacity" => {
                 self.settings.bg_opacity = v.clamp(0.0, 1.0) as f32;
-                self.send(json!({"cmd": "set_bg_opacity", "v": self.settings.bg_opacity}));
+                let eff = self
+                    .playing_track
+                    .as_ref()
+                    .map(|(id, _, _)| self.settings.effective_for(id).bg_opacity)
+                    .unwrap_or(self.settings.bg_opacity);
+                self.send(json!({"cmd": "set_bg_opacity", "v": eff}));
             }
             "cursor_size" => {
                 self.settings.cursor_size = v.clamp(0.1, 2.0) as f32;
@@ -3138,6 +3273,16 @@ impl App {
             }
             _ => {
                 if let Some(kind) = Self::field_kind(ed.field) {
+                    if text.is_empty() && matches!(ed.field, Field::OvOffset | Field::OvBg) {
+                        if let Some(ov_ed) = self.overrides.as_mut() {
+                            match ed.field {
+                                Field::OvOffset => ov_ed.ov.audio_offset_ms = None,
+                                Field::OvBg => ov_ed.ov.bg_opacity = None,
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
                     if let Ok(v) = text.parse::<f64>() {
                         let (_, scale) = Self::num_unit(kind);
                         self.set_num(kind, v * scale);
@@ -5185,50 +5330,48 @@ impl App {
             .into_any_element()
     }
 
-    /// 通用 ListState 滚动条(可拖拽)。
+    /// 通用固定行高 `ListState` 滚动条(可拖拽,`O(1)` 逻辑坐标映射)。
     fn list_scrollbar(
         &self,
         state: &gpui::ListState,
+        row_h: f32,
         id: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let max: f32 = state.max_offset_for_scrollbar().height.into();
+        let geom = VirtualListGeom {
+            item_count: state.item_count(),
+            row_h,
+            special: None,
+        };
         let view: f32 = state.viewport_bounds().size.height.into();
-        if max <= 0.5 {
+        let max = geom.max_scroll(view);
+        if view <= 0.5 || max <= 0.5 {
             return div()
                 .id(gpui::ElementId::Name(format!("bar{id}hidden").into()))
                 .into_any_element();
         }
         let ratio = (view / (view + max)).clamp(0.08, 1.0);
-        // ListState 的 scroll_px_offset_for_scrollbar 也是负值(内部返回 -offset),
-        // 直接交给 scroll_frac(它只取一次负)。再套一层负号会让比例恒为 0。
-        let frac = scroll_frac(
-            f32::from(state.scroll_px_offset_for_scrollbar().y),
-            max,
-        );
+        let top = state.logical_scroll_top();
+        let cur = geom.offset_to_px(top.item_ix, f32::from(top.offset_in_item));
+        let frac = (cur / max).clamp(0.0, 1.0);
         let hot = self.sb_hover.get() == Some(id);
         let dur = Duration::from_millis(140);
         let (idle, accent) = (pal().thumb, pal().accent);
 
-        // 指针 → 滚动位置(ListState 的偏移已经取过负号,这边按正值算)
+        // 指针 → 逻辑索引 `O(1)` 跳转,不触发全表预测量
         let st = state.clone();
         let seek = move |track_top: f32, track_h: f32, pointer_y: f32| {
-            let max: f32 = st.max_offset_for_scrollbar().height.into();
-            let view: f32 = st.viewport_bounds().size.height.into();
-            if max <= 0.0 {
-                return;
-            }
-            let r = (view / (view + max)).clamp(0.08, 1.0);
-            let thumb_h = track_h * r;
-            let rel = (pointer_y - track_top - thumb_h / 2.0)
-                .clamp(0.0, (track_h - thumb_h).max(0.0));
-            let f = if track_h - thumb_h > 0.0 {
-                rel / (track_h - thumb_h)
-            } else {
-                0.0
-            };
-            let cur: f32 = (-st.scroll_px_offset_for_scrollbar().y).into();
-            st.scroll_by(px(f * max - cur));
+            seek_virtual_list(
+                &st,
+                VirtualListGeom {
+                    item_count: st.item_count(),
+                    row_h,
+                    special: None,
+                },
+                track_top,
+                track_h,
+                pointer_y,
+            );
         };
 
         let thumb = div()
@@ -5302,44 +5445,49 @@ impl App {
             .into_any_element()
     }
 
-    /// 曲库虚拟列表滚动条:可拖拽 + 悬停加宽提亮。
+    /// 曲库虚拟列表的 `O(1)` 几何参数:所有谱面行等高 `LIB_ROW_H`,最多 1 个展开难度块变高。
+    fn lib_list_geom(&self) -> VirtualListGeom {
+        let item_count = self.lib_list.item_count();
+        let special = self
+            .expanded_row
+            .filter(|i| *i < self.rows.len())
+            .and_then(|k| {
+                let six = k + 1;
+                if six >= item_count {
+                    return None;
+                }
+                if let Some(b) = self.lib_list.bounds_for_item(six) {
+                    let h: f32 = b.size.height.into();
+                    if h > 0.5 {
+                        self.lib_chips_h.set(h);
+                    }
+                }
+                Some((six, self.lib_chips_h.get()))
+            });
+        VirtualListGeom {
+            item_count,
+            row_h: LIB_ROW_H,
+            special,
+        }
+    }
+
+    /// 曲库虚拟列表滚动条:可拖拽 + 悬停加宽提亮(`O(1)` 逻辑坐标映射,直接一步拉到底)。
     fn lib_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let max: f32 = self.lib_list.max_offset_for_scrollbar().height.into();
+        let geom = self.lib_list_geom();
         let view: f32 = self.lib_list.viewport_bounds().size.height.into();
-        if max <= 0.5 {
+        let max = geom.max_scroll(view);
+        if view <= 0.5 || max <= 0.5 {
             return div()
                 .id(gpui::ElementId::Name("libbarhidden".into()))
                 .into_any_element();
         }
         let ratio = (view / (view + max)).clamp(0.08, 1.0);
-        // 同上:负偏移,别再套负号
-        let frac = scroll_frac(
-            f32::from(self.lib_list.scroll_px_offset_for_scrollbar().y),
-            max,
-        );
+        let top = self.lib_list.logical_scroll_top();
+        let cur = geom.offset_to_px(top.item_ix, f32::from(top.offset_in_item));
+        let frac = (cur / max).clamp(0.0, 1.0);
         let hot = self.sb_hover.get() == Some("lib");
         let dur = Duration::from_millis(140);
         let (idle, accent) = (pal().thumb, pal().accent);
-
-        let st = self.lib_list.clone();
-        let seek = move |track_top: f32, track_h: f32, pointer_y: f32| {
-            let max: f32 = st.max_offset_for_scrollbar().height.into();
-            let view: f32 = st.viewport_bounds().size.height.into();
-            if max <= 0.0 {
-                return;
-            }
-            let r = (view / (view + max)).clamp(0.08, 1.0);
-            let thumb_h = track_h * r;
-            let rel = (pointer_y - track_top - thumb_h / 2.0)
-                .clamp(0.0, (track_h - thumb_h).max(0.0));
-            let f = if track_h - thumb_h > 0.0 {
-                rel / (track_h - thumb_h)
-            } else {
-                0.0
-            };
-            let cur: f32 = (-st.scroll_px_offset_for_scrollbar().y).into();
-            st.scroll_by(px(f * max - cur));
-        };
 
         let thumb = div()
             .id("libthumb")
@@ -5401,7 +5549,10 @@ impl App {
                 if this.sb_hover.get() != Some("lib") {
                     this.sb_hover.set(Some("lib"));
                 }
-                seek(
+                let g = this.lib_list_geom();
+                seek_virtual_list(
+                    &this.lib_list,
+                    g,
                     f32::from(e.bounds.origin.y),
                     track_h,
                     f32::from(e.event.position.y),
@@ -5429,7 +5580,7 @@ impl App {
             .id(gpui::ElementId::Name(set_id.clone().into()))
             .relative()
             .w_full()
-            .h(px(84.0))
+            .h(px(LIB_ROW_H))
             .overflow_hidden()
             .bg(if previewing { rgb(pal().tint_preview) } else { rgb(pal().bg) })
             .hover(|st| st.bg(rgb(pal().row_hover)))
@@ -6592,7 +6743,7 @@ impl App {
             .children(drag_slot_overlay)
             .child(list)
             .children(drag_origin_marker)
-            .child(self.list_scrollbar(&self.queue_list, "queue", cx))
+            .child(self.list_scrollbar(&self.queue_list, QUEUE_ROW_H, "queue", cx))
             .children(if self.queue.is_empty() {
                 Some(
                     div()
@@ -7102,6 +7253,7 @@ impl App {
     }
 
     fn save_overrides(&mut self) {
+        self.commit_num_edit();
         let Some(ed) = self.overrides.take() else { return };
         if ed.ov.enabled {
             self.settings.set_overrides.insert(ed.set_id.clone(), ed.ov);
@@ -9235,8 +9387,40 @@ impl App {
                     .child(div().px_2().py_1().rounded_md().bg(rgb(pal().ctl)).child(tri_label(value)))
             }
         };
-        let offset = ed.ov.audio_offset_ms.unwrap_or(0.0);
-        let bg = ed.ov.bg_opacity.unwrap_or(0.7).clamp(0.0, 1.0);
+        let offset_follow = ed.ov.audio_offset_ms.is_none();
+        let offset = ed.ov.audio_offset_ms.unwrap_or(self.settings.audio_offset_ms);
+        let bg_follow = ed.ov.bg_opacity.is_none();
+        let bg = ed.ov.bg_opacity.unwrap_or(self.settings.bg_opacity).clamp(0.0, 1.0);
+        let follow_btn = |id: &'static str, active: bool, is_bg: bool, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if active { rgb(pal().accent) } else { rgb(pal().ctl) })
+                .text_color(if active { rgb(0xffffff) } else { rgb(pal().text) })
+                .when(!active, |d| d.hover(|st| st.bg(rgb(pal().ctl_hover))))
+                .child(crate::t!("override.follow"))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    let g_offset = this.settings.audio_offset_ms;
+                    let g_bg = this.settings.bg_opacity.clamp(0.0, 1.0);
+                    let target_field = if is_bg { Field::OvBg } else { Field::OvOffset };
+                    if this.edit.as_ref().is_some_and(|e| e.field == target_field) {
+                        this.edit = None;
+                    }
+                    if let Some(ed) = this.overrides.as_mut() {
+                        if is_bg {
+                            ed.ov.bg_opacity = if ed.ov.bg_opacity.is_some() { None } else { Some(g_bg) };
+                        } else {
+                            ed.ov.audio_offset_ms =
+                                if ed.ov.audio_offset_ms.is_some() { None } else { Some(g_offset) };
+                        }
+                    }
+                    cx.notify();
+                }))
+        };
         div()
             .absolute()
             .top_0()
@@ -9296,7 +9480,7 @@ impl App {
                     .child(tri_row(crate::t!("settings.hitsound"), DropKind::OvHitsound, ed.ov.hitsound, cx))
                     .child(tri_row(crate::t!("settings.beatmap_hitsounds"), DropKind::OvBeatmapHitsounds, ed.ov.beatmap_hitsounds, cx))
                     .child(tri_row(crate::t!("settings.hide_gameplay"), DropKind::OvGameplayHidden, ed.ov.gameplay_hidden, cx))
-                    // 音效偏移:直接输入数值
+                    // 音效偏移:可跟随全局,也可输入自定义数值
                     .child({
                         let row = div()
                             .flex()
@@ -9308,23 +9492,40 @@ impl App {
                             .text_color(text_c)
                             .child(crate::t!("settings.offset"));
                         if enabled {
-                            row.child(self.text_field(
-                                Field::OvOffset,
-                                &format!("{:.0} ms", offset),
-                                96.0,
-                                cx,
-                            ))
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(follow_btn("ov-offset-follow", offset_follow, false, cx))
+                                    .child(
+                                        div()
+                                            .when(offset_follow, |d| d.opacity(0.6))
+                                            .child(self.text_field(
+                                                Field::OvOffset,
+                                                &format!("{:.0} ms", offset),
+                                                96.0,
+                                                cx,
+                                            )),
+                                    ),
+                            )
                         } else {
                             row.opacity(0.45).child(
                                 div()
                                     .px_2()
+                                    .py_1()
                                     .rounded_md()
                                     .bg(rgb(pal().ctl))
-                                    .child(format!("{:.0} ms", offset)),
+                                    .child(if offset_follow {
+                                        crate::t!("override.follow").to_string()
+                                    } else {
+                                        format!("{:.0} ms", offset)
+                                    }),
                             )
                         }
                     })
-                    // 背景亮度:滑杆 + 数值输入
+                    // 背景亮度:可跟随全局,也可滑杆 + 数值输入覆盖
                     .child({
                         let row = div()
                             .flex()
@@ -9342,21 +9543,35 @@ impl App {
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(self.fader("ov_bg", bg, 180.0, cx))
-                                    .child(self.text_field(
-                                        Field::OvBg,
-                                        &format!("{:.0}%", bg * 100.0),
-                                        84.0,
-                                        cx,
-                                    )),
+                                    .child(follow_btn("ov-bg-follow", bg_follow, true, cx))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(bg_follow, |d| d.opacity(0.6))
+                                            .child(self.fader("ov_bg", bg, 150.0, cx))
+                                            .child(self.text_field(
+                                                Field::OvBg,
+                                                &format!("{:.0}%", bg * 100.0),
+                                                76.0,
+                                                cx,
+                                            )),
+                                    ),
                             )
                         } else {
                             row.opacity(0.45).child(
                                 div()
                                     .px_2()
+                                    .py_1()
                                     .rounded_md()
                                     .bg(rgb(pal().ctl))
-                                    .child(format!("{:.0}%", bg * 100.0)),
+                                    .child(if bg_follow {
+                                        crate::t!("override.follow").to_string()
+                                    } else {
+                                        format!("{:.0}%", bg * 100.0)
+                                    }),
                             )
                         }
                     })
@@ -9920,6 +10135,65 @@ mod drag_slot_tests {
         assert_eq!(scroll_frac(-200.0, 200.0), 1.0, "底部");
         assert_eq!(scroll_frac(-400.0, 200.0), 1.0, "越界夹到 1");
         assert_eq!(scroll_frac(-10.0, 0.0), 0.0, "不可滚动");
+    }
+
+    #[test]
+    fn virtual_list_geom_o1_mapping() {
+        // 1. 等高 10000 行大列表:精确总高与 O(1) 往返映射
+        let fixed = VirtualListGeom {
+            item_count: 10_000,
+            row_h: 84.0,
+            special: None,
+        };
+        assert_eq!(fixed.total_height(), 840_000.0);
+        let max = fixed.max_scroll(600.0);
+        assert_eq!(max, 839_400.0);
+        for target in [0.0, max * 0.5, max] {
+            let (ix, off) = fixed.px_to_offset(target);
+            let back = fixed.offset_to_px(ix, off);
+            assert!(
+                (back - target).abs() < 0.05,
+                "fixed roundtrip target={target} -> ({ix}, {off}) -> {back}"
+            );
+        }
+
+        // 2. 含中间展开特殊项(ix=3, h=130):之前/内部/之后均精确往返
+        let with_chips = VirtualListGeom {
+            item_count: 10,
+            row_h: 84.0,
+            special: Some((3, 130.0)),
+        };
+        assert_eq!(with_chips.total_height(), 9.0 * 84.0 + 130.0);
+        for target in [0.0, 100.0, 252.0, 300.0, 382.0, 500.0, with_chips.total_height()] {
+            let (ix, off) = with_chips.px_to_offset(target);
+            let back = with_chips.offset_to_px(ix, off);
+            assert!(
+                (back - target).abs() < 0.05,
+                "chips roundtrip target={target} -> ({ix}, {off}) -> {back}"
+            );
+        }
+
+        // 3. 特殊项本身是最后一项时,不越界也不 panic
+        let tail_special = VirtualListGeom {
+            item_count: 3,
+            row_h: 84.0,
+            special: Some((2, 130.0)),
+        };
+        assert_eq!(tail_special.total_height(), 2.0 * 84.0 + 130.0);
+        let (ix, off) = tail_special.px_to_offset(tail_special.total_height() + 50.0);
+        assert_eq!(ix, 2);
+        assert!((off - 130.0).abs() < 0.05);
+
+        // 4. 空列表保护
+        let empty = VirtualListGeom {
+            item_count: 0,
+            row_h: 84.0,
+            special: Some((0, 100.0)),
+        };
+        assert_eq!(empty.total_height(), 0.0);
+        assert_eq!(empty.max_scroll(600.0), 0.0);
+        assert_eq!(empty.offset_to_px(5, 10.0), 0.0);
+        assert_eq!(empty.px_to_offset(120.0), (0, 0.0));
     }
 
     /// 快捷键捕获:gpui 的按键事件 → 快捷键文本,且必须能被真正注册用的解析器接受。
