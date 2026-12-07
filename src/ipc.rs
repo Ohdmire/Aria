@@ -64,6 +64,8 @@ pub enum Command {
             speed: f32,
             #[serde(default)]
             start: f32,
+            #[serde(default)]
+            start_from_preview: bool,
             #[serde(default = "default_loop")]
             loop_playback: bool,
             #[serde(default)]
@@ -148,6 +150,8 @@ pub enum Command {
     SetCursorRipples { on: bool },
     /// Legacy Kiai 节拍闪烁开关(刻意默认关;实时生效)。
     SetKiaiFlash { on: bool },
+    /// 按 osu!lazer 预览点起播开关(仅作用于下次 Load / 单曲循环重开)。
+    SetStartFromPreview { on: bool },
     /// 皮肤热切换(不重载不重解析):重解皮肤 → 重打包图集 →
     /// set_atlas 热换 GPU 纹理 → 重置皮肤缓存 → 重涂 combo 色 →
     /// 热换打击音效采样。音频/时钟/判定/storyboard 全部保留;
@@ -257,6 +261,9 @@ pub enum Event {
         /// 合并后的 Kiai 时间段 `[start_ms, end_ms]` (播放条标记使用)。
         #[serde(default)]
         kiai_ranges: Vec<[f32; 2]>,
+        /// 实际起播时刻(ms;默认 0,开启预览点起播时为 `preview_start_ms`)。
+        #[serde(default)]
+        start_ms: f32,
     },
     /// 心跳:每秒 + 每次状态变化后上报。
     #[serde(rename_all = "camelCase")]

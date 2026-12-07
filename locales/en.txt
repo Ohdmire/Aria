@@ -213,6 +213,7 @@ settings.render_off = Player mode
 settings.skin_argon = Built-in Argon
 settings.snaking_in = Slider snaking in
 settings.snaking_out = Slider snaking out
+settings.start_from_preview = Start from preview point
 settings.source = Library source
 settings.speed = Playback speed
 settings.stable_dir = osu!stable folder

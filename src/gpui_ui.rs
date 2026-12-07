@@ -405,6 +405,8 @@ struct PlayStatus {
     ended: bool,
     /// 子进程每次 Load 完成(loaded 事件)自增,用来判断新曲是否真的就绪。
     load_seq: u64,
+    /// `loaded` 事件回报的实际起播时刻(秒)。
+    loaded_start: f64,
     /// 合并后的 Kiai 高潮时间段 `(start_secs, end_secs)` (由 `loaded` 事件上报)。
     kiai_ranges: Vec<(f64, f64)>,
 }
@@ -1497,10 +1499,10 @@ impl App {
     }
 
     fn play(&mut self, set_id: &str, sha2: Option<&str>, mods: u32) {
-        self.play_at(set_id, sha2, mods, 0.0);
+        self.play_at(set_id, sha2, mods, 0.0, self.settings.start_from_preview);
     }
 
-    fn play_at(&mut self, set_id: &str, sha2: Option<&str>, mods: u32, start_ms: f32) {
+    fn play_at(&mut self, set_id: &str, sha2: Option<&str>, mods: u32, start_ms: f32, start_from_preview: bool) {
         let start_ms = start_ms.max(0.0);
         // 曲库还没解析完:若该难度已有路径缓存则直接开播,否则挂起等曲库
         let cached_explicit = sha2
@@ -1570,6 +1572,7 @@ impl App {
             "cmd": "load", "path": path,
             "speed": self.settings.speed,
             "start": start_ms,
+            "start_from_preview": start_from_preview,
             "manifest": manifest,
             "storyboard": eff.storyboard,
             "video": eff.storyboard,
@@ -1606,6 +1609,7 @@ impl App {
             if let Ok(mut st) = self.status.lock() {
                 self.load_seq_seen = st.load_seq;
                 st.t = start_secs;
+                st.loaded_start = start_secs;
                 st.kiai_ranges.clear();
             }
             self.current_title(set_id, Some(&chosen));
@@ -2022,6 +2026,7 @@ impl App {
             ffprobe,
             log_on,
             fps,
+            start_from_preview,
         ) = {
             let s = &self.settings;
             (
@@ -2050,6 +2055,7 @@ impl App {
                 s.ffprobe.clone(),
                 s.log_enabled,
                 s.fps,
+                s.start_from_preview,
             )
         };
         let cmds = [
@@ -2059,6 +2065,7 @@ impl App {
             json!({"cmd": "set_pp", "on": pp}),
             json!({"cmd": "set_hit_animations", "on": hit_anim}),
             json!({"cmd": "set_kiai_flash", "on": kiai_flash}),
+            json!({"cmd": "set_start_from_preview", "on": start_from_preview}),
             json!({"cmd": "set_break_lighten", "on": brk_lighten}),
             json!({"cmd": "set_cursor", "on": cursor_on}),
             json!({"cmd": "set_cursor_size", "x": cursor_sz}),
@@ -2103,6 +2110,7 @@ impl App {
             json!({"cmd": "set_break_lighten", "on": s.break_lighten}),
             json!({"cmd": "set_hit_animations", "on": !s.reduce_anim}),
             json!({"cmd": "set_kiai_flash", "on": s.kiai_flash}),
+            json!({"cmd": "set_start_from_preview", "on": s.start_from_preview}),
             json!({"cmd": "set_gameplay_hidden", "on": s.gameplay_hidden}),
             json!({"cmd": "set_fade", "on": s.fade_audio}),
             json!({"cmd": "set_cursor", "on": s.cursor}),
@@ -2617,6 +2625,10 @@ impl App {
             }
             "dblclick_add" => self.settings.dblclick_add = !self.settings.dblclick_add,
             "quick_add" => self.settings.quick_add = !self.settings.quick_add,
+            "start_from_preview" => {
+                self.settings.start_from_preview = !self.settings.start_from_preview;
+                self.send(json!({"cmd": "set_start_from_preview", "on": self.settings.start_from_preview}));
+            }
             "loop_playback" => {
                 self.settings.loop_playback = !self.settings.loop_playback;
                 self.send(json!({"cmd": "set_loop", "on": self.settings.loop_playback}));
@@ -3397,18 +3409,18 @@ impl App {
         };
         if self.awaiting_start {
             // 载入新曲期间:子进程还在报上一首的状态(t_ms 是旧值),
-            // 等 loaded 事件(load_seq 变化)再接受,进度条期间保持 0。
-            let loaded = self
+            // 等 loaded 事件(load_seq 变化)再接受,期间进度条保持起播锚点。
+            let (loaded, loaded_start) = self
                 .status
                 .lock()
-                .map(|st| st.load_seq != self.load_seq_seen)
-                .unwrap_or(false);
+                .map(|st| (st.load_seq != self.load_seq_seen, st.loaded_start))
+                .unwrap_or((false, 0.0));
             // 兜底:加载失败/没有 loaded 事件时最多等 8 秒
             if loaded || self.prog_at.elapsed().as_secs() > 8 {
                 self.awaiting_start = false;
-                // 新曲从 0 开始:不要用可能还是上一首的状态值
+                // 新曲从实际起播点开始(0 或预览点):不要用可能还是上一首的状态值
                 self.playing = true;
-                self.prog_ms = 0.0;
+                self.prog_ms = loaded_start;
                 self.prog_at = std::time::Instant::now();
                 dirty = true;
             }
@@ -3752,6 +3764,7 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
                         }
                     }
                     Some("loaded") => {
+                        let start_secs = v["startMs"].as_f64().unwrap_or(0.0) / 1000.0;
                         let kiai_ranges = v["kiaiRanges"]
                             .as_array()
                             .map(|arr| {
@@ -3767,6 +3780,8 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
                             .unwrap_or_default();
                         if let Ok(mut st) = status.lock() {
                             st.duration = v["durationMs"].as_f64().unwrap_or(0.0) / 1000.0;
+                            st.loaded_start = start_secs;
+                            st.t = start_secs;
                             st.kiai_ranges = kiai_ranges;
                             st.load_seq = st.load_seq.wrapping_add(1);
                         }
@@ -6846,6 +6861,7 @@ impl App {
             })
             .child(self.toggle_row(crate::t!("settings.quick_add"), s.quick_add, "quick_add", cx))
             .child(self.toggle_row(crate::t!("settings.dblclick_add"), s.dblclick_add, "dblclick_add", cx))
+            .child(self.toggle_row(crate::t!("settings.start_from_preview"), s.start_from_preview, "start_from_preview", cx))
             // 难度不再单独成行:统一在「默认快速加入选项」里设置
             .child(
                 div()
@@ -7288,7 +7304,13 @@ impl App {
                 } else {
                     (resume_secs * 1000.0) as f32
                 };
-                self.play_at(&set_id, sha.as_deref(), mods, start_ms);
+                self.play_at(
+                    &set_id,
+                    sha.as_deref(),
+                    mods,
+                    start_ms,
+                    start_ms == 0.0 && self.settings.start_from_preview,
+                );
                 if !was_playing {
                     self.playing = false;
                     self.send(json!({"cmd": "pause"}));

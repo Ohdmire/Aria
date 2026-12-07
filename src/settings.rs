@@ -64,6 +64,10 @@ pub struct Settings {
     /// 曲库播放模式(单曲循环/顺序/随机/不重复随机)。
     #[serde(default)]
     pub play_mode: PlayMode,
+    /// 按 osu!lazer 预览点起播(`WorkingBeatmap.PrepareTrackForPreview`:
+    /// 使用 `[General] PreviewTime`,缺省或超长回落 40% 位置并提前 30ms)。默认关。
+    #[serde(default)]
+    pub start_from_preview: bool,
     /// 顺序/随机播放的来源收藏夹(None = 全部谱面)。
     #[serde(default)]
     pub collection: Option<String>,
@@ -377,6 +381,7 @@ impl Default for Settings {
             lazer_dir: None,
             stable_dir: None,
             play_mode: PlayMode::ListOrder,
+            start_from_preview: false,
             collection: None,
             volume: default_volume(),
             hitsound: default_hitsound(),
@@ -646,6 +651,8 @@ mod tests {
         assert!(!legacy.kiai_flash, "缺字段 kiai_flash 应回落默认关");
         assert!(d.show_kiai_bar, "进度条 Kiai 段落标记默认开");
         assert!(legacy.show_kiai_bar, "缺字段 show_kiai_bar 应回落默认开");
+        assert!(!d.start_from_preview, "从预览点起播默认关");
+        assert!(!legacy.start_from_preview, "缺字段 start_from_preview 应回落默认关");
     }
 
     /// 全局快捷键默认关闭,且不预设任何组合(留给用户自行填写)。

@@ -825,6 +825,7 @@ struct LoadParams {
     diff: Option<String>,
     speed: f32,
     start: f32,
+    start_from_preview: bool,
     loop_playback: bool,
     /// lazer 谱面集虚拟文件表(零拷贝;None = 普通路径流)。
     manifest: Option<Vec<VFile>>,
@@ -1260,6 +1261,8 @@ struct WallApp {
     /// Legacy Kiai 节拍闪烁(`LegacyKiaiFlashingDrawable`):故意默认关
     /// (刻意实现,避免常驻桌面视觉干扰)。
     kiai_flash: bool,
+    /// 按 osu!lazer 预览点起播(`WorkingBeatmap.PrepareTrackForPreview`,默认关)。
+    start_from_preview: bool,
     /// 休息段背景变亮(break 期间背景图暗度 −0.3,800ms 淡变)。
     break_lighten: bool,
     /// 光标渲染开关(关 = 光标与拖尾都不画)。
@@ -1453,6 +1456,7 @@ impl WallApp {
             pp_display: false,
             hit_animations: true,
             kiai_flash: false, // 壁纸刻意默认关闭 Legacy Kiai 节拍闪烁
+            start_from_preview: false,
             break_lighten: false, // 壁纸特设:与上游默认相反
             cursor_on: true,
             cursor_size: 1.0,
@@ -1778,29 +1782,9 @@ impl WallApp {
         self.fl_on = p.flashlight || self.track_fl;
         self.track_rate = mods_rate(p.mods);
         self.pitch_preserve = p.mods & MOD_NC == 0;
-        if self.render_desired() {
-            let game = self.game.clone().unwrap();
-            let mut skin = self.skin.take().unwrap();
-            let result = self.build_render_session(event_loop, &game, &mut skin, p.start);
-            self.skin = Some(skin);
-            match result {
-                Ok(session) => {
-                    self.adopt_render_session(session);
-                    // BG 载入期超分:主渲染设备上放大 + 图集热换(无第二
-                    // 设备;与运行期切换滤镜同一条路径)
-                    if self.upscale != osu_replay_render::UpscaleMode::Off {
-                        self.hot_swap_bg_upscale(self.upscale);
-                    }
-                }
-                Err(e) => {
-                    if !e.is_empty() {
-                        self.out.send(&Event::Error { message: e });
-                    }
-                }
-            }
-        }
-
-        // ---- 核心会话接管,同时起播 ----
+        self.start_from_preview = p.start_from_preview;
+        // 总时长需在起播点计算之前算好:预览点起播(`WorkingBeatmap.PrepareTrackForPreview`)
+        // 在 PreviewTime 缺省或超长时回落到 0.4 * track_duration_ms。
         self.track_duration_ms = match &self.audio_path {
             Some(path) => {
                 let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1821,8 +1805,39 @@ impl WallApp {
             }
             None => self.limit(),
         };
+        let effective_start = if p.start > 0.0 || !p.start_from_preview {
+            p.start
+        } else {
+            self.game
+                .as_ref()
+                .map(|g| g.preview_start_ms(self.track_duration_ms as f64) as f32)
+                .unwrap_or(0.0)
+        };
+        if self.render_desired() {
+            let game = self.game.clone().unwrap();
+            let mut skin = self.skin.take().unwrap();
+            let result = self.build_render_session(event_loop, &game, &mut skin, effective_start);
+            self.skin = Some(skin);
+            match result {
+                Ok(session) => {
+                    self.adopt_render_session(session);
+                    // BG 载入期超分:主渲染设备上放大 + 图集热换(无第二
+                    // 设备;与运行期切换滤镜同一条路径)
+                    if self.upscale != osu_replay_render::UpscaleMode::Off {
+                        self.hot_swap_bg_upscale(self.upscale);
+                    }
+                }
+                Err(e) => {
+                    if !e.is_empty() {
+                        self.out.send(&Event::Error { message: e });
+                    }
+                }
+            }
+        }
+
+        // ---- 核心会话接管,同时起播 ----
         self.looping = p.loop_playback;
-        self.clock = Clock::new(p.start, self.track_rate * p.speed.clamp(0.05, 16.0));
+        self.clock = Clock::new(effective_start, self.track_rate * p.speed.clamp(0.05, 16.0));
         self.ended_sent = false;
         self.audio_eof = false;
         self.stall_strikes = 0;
@@ -1832,12 +1847,12 @@ impl WallApp {
         self.hs_sounds = hs_sounds;
         self.hs_cursor = self
             .hs_events
-            .partition_point(|e| e.time <= (p.start + self.audio_offset_ms) as f64);
+            .partition_point(|e| e.time <= (effective_start + self.audio_offset_ms) as f64);
         // SB 采样游标同样按起始时刻定位:原位重载(start 在曲中)时若归
         // 零,首个 tick 会把开头到当前位置的 storyboard 语音一口气补播
         //(adopt_render_session 的归零只适合从头起播)。
         self.sb_sample_cursor = self.sb_samples.partition_point(|(t0, _, _)| {
-            *t0 as f64 <= (p.start + self.audio_offset_ms) as f64
+            *t0 as f64 <= (effective_start + self.audio_offset_ms) as f64
         });
         self.stop_loops();
 
@@ -1857,7 +1872,7 @@ impl WallApp {
                     true
                 } else {
                     // 1× 直通 / Nightcore 升调:原文件直接播
-                    out.play(path, p.start, eff, 1.0, fade_in)
+                    out.play(path, effective_start, eff, 1.0, fade_in)
                 }
             }
             (Some(out), None) => {
@@ -1884,6 +1899,7 @@ impl WallApp {
             has_audio,
             mods: p.mods,
             kiai_ranges,
+            start_ms: effective_start,
         });
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -3218,10 +3234,18 @@ impl WallApp {
         }
     }
 
-    /// 循环回到开头:重建场景状态(重置动画,HUD 保持当前开关),两路音频
-    /// 整曲重开;视频管道重置(只向前推帧,不重置会冻在上一遍的最后帧)。
+    /// 循环回到开头(开启预览点起播时回到 `preview_start_ms`):重建场景状态(重置动画,HUD 保持当前开关),
+    /// 两路音频从目标起播点重开;视频管道重置(只向前推帧,不重置会冻在上一遍的最后帧)。
     fn restart_from_zero(&mut self) {
-        self.clock.seek(0.0);
+        let restart_ms = if self.start_from_preview {
+            self.game
+                .as_ref()
+                .map(|g| g.preview_start_ms(self.track_duration_ms as f64) as f32)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        self.clock.seek(restart_ms);
         self.ended_sent = false;
         self.audio_eof = false;
         self.stall_strikes = 0;
@@ -3248,9 +3272,12 @@ impl WallApp {
             scene.flashlight = self.fl_on;
             self.scene = Some(scene);
         }
-        self.hs_cursor = 0;
+        let sample_cutoff = (restart_ms + self.audio_offset_ms) as f64;
+        self.hs_cursor = self.hs_events.partition_point(|e| e.time <= sample_cutoff);
         self.stop_sb_samples();
-        self.sb_sample_cursor = 0;
+        self.sb_sample_cursor = self
+            .sb_samples
+            .partition_point(|(t0, _, _)| *t0 as f64 <= sample_cutoff);
         self.stop_loops();
         if let Some(sb) = &mut self.sb_layer {
             sb.reset_video();
@@ -3262,11 +3289,12 @@ impl WallApp {
             // 循环重开:tempo 预处理文件直接复用(无需重新处理);
             // 变调路径回原文件带速率
             if let Some(tmp) = self.last_stretch.clone() {
-                out.play(&tmp, 0.0, 1.0, speed as f64, fade_in);
+                out.play(&tmp, restart_ms, 1.0, speed as f64, fade_in);
             } else if let Some(p) = &path {
-                out.play(p, 0.0, speed, 1.0, fade_in);
+                out.play(p, restart_ms, speed, 1.0, fade_in);
             }
         }
+        self.send_status();
     }
 
     /// 后台 SoundTouch tempo 预处理:整曲解码 → 变速不变调 → 临时 WAV,
@@ -3752,7 +3780,7 @@ impl WallApp {
                 }
                 Err(e) => self.out.send(&Event::Error { message: format!("{e:#}") }),
             },
-            Command::Load { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
+            Command::Load { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
                 self.upscale_quality = upscale_quality.clone();
                 self.upscale = osu_replay_render::UpscaleMode::parse(&upscale);
                 self.monitor_device = monitor_device.filter(|s| !s.trim().is_empty());
@@ -3762,7 +3790,7 @@ impl WallApp {
                 });
                 self.apply_load(
                     event_loop,
-                    LoadParams { path, diff, speed, start, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
+                    LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
                 );
             }
             Command::Reload => {
@@ -3771,11 +3799,15 @@ impl WallApp {
                 // 被外部销毁(explorer 重启/显示拓扑变化,拔带音频的
                 // HDMI 也算)后自动重挂,暂停中的壁纸会自己唱起来。
                 let was_paused = self.user_paused;
-                // 未播完:从当前进度续;已播完(曲终未循环):整曲重开
+                // 未播完:从当前进度续;已播完(曲终未循环):按当前预览点设置重开
                 let at_end = self.clock.t >= self.limit();
                 if let Some(mut p) = self.last_load.clone() {
                     if !at_end {
                         p.start = self.clock.t;
+                        p.start_from_preview = false;
+                    } else {
+                        p.start = 0.0;
+                        p.start_from_preview = self.start_from_preview;
                     }
                     self.apply_load(event_loop, p);
                     if was_paused {
@@ -3952,6 +3984,7 @@ impl WallApp {
             }
             Command::SetFail { .. } => {} // autoplay 模式无 Pass/Fail 层区分
             Command::SetLoop { on } => self.looping = on,
+            Command::SetStartFromPreview { on } => self.start_from_preview = on,
             Command::Status => self.send_status(),
             Command::SetVolume { v } => {
                 // 期望音量先落字段(管线重建后按它重放),再下发当前管线

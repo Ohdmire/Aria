@@ -820,6 +820,7 @@ Sprite,Background,Centre,\"SB\\Flashy.jpg\",320,240
             speed: 1.0,
             mods: 0,
             start: 0.0,
+            start_from_preview: false,
             loop_playback: false,
             manifest: Some(files),
             skin: None,

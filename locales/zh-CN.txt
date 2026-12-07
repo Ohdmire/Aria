@@ -213,6 +213,7 @@ settings.render_off = 播放器模式
 settings.skin_argon = 内置 Argon
 settings.snaking_in = 滑条渐入
 settings.snaking_out = 滑条渐出
+settings.start_from_preview = 从预览点起播
 settings.source = 曲库源
 settings.speed = 播放速度
 settings.stable_dir = osu!stable 目录
