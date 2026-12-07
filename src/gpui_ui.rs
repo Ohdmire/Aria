@@ -166,6 +166,12 @@ const QUEUE_ROW_H: f32 = 84.0;
 const LIB_ROW_H: f32 = 84.0;
 /// 曲库展开难度块尚未被 GPUI 测量时的默认估算高度。
 const LIB_CHIPS_FALLBACK_H: f32 = 56.0;
+/// 列表缩略图缓存上限(张):64px BGRA 约 16KB/张,512 张仅 ~8MB,大幅减少反复拖拽丢缓存。
+const THUMB_CACHE_CAP: usize = 512;
+/// 后台解码 LIFO 栈上限:只保留最近可见行请求,快速拖过几千行时自动淘汰陈旧中间帧。
+const THUMB_QUEUE_CAP: usize = 48;
+/// 后台封面解码线程数。
+const THUMB_WORKERS: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -471,7 +477,7 @@ enum SliderKind {
 struct DragPreview {
     title: String,
     artist: String,
-    cover: Option<Arc<gpui::Image>>,
+    cover: Option<Arc<gpui::RenderImage>>,
     /// 源队列行号(1 起),方便拖动时随时对照原位置。
     origin_num: usize,
 }
@@ -519,7 +525,7 @@ impl Render for DragPreview {
                             .rounded_md()
                             .overflow_hidden()
                             .child(match &self.cover {
-                                Some(img) => gpui::img(gpui::ImageSource::Image(img.clone()))
+                                Some(img) => gpui::img(gpui::ImageSource::Render(img.clone()))
                                     .w_full()
                                     .h_full()
                                     .object_fit(gpui::ObjectFit::Cover)
@@ -813,7 +819,6 @@ fn save_path_cache(cache: &HashMap<String, PathEntry>) {
 }
 
 struct LibPayload {
-    thumbs: HashMap<String, Option<Arc<gpui::Image>>>,
     lib: Arc<crate::lazer::LazerLibrary>,
     all_rows: Vec<Row>,
     collections: Vec<String>,
@@ -954,8 +959,7 @@ struct App {
     logo: Arc<gpui::Image>,
     hero: HashMap<String, Option<Arc<gpui::Image>>>,
     hero_order: std::collections::VecDeque<String>,
-    thumbs: Mutex<HashMap<String, Option<Arc<gpui::Image>>>>,
-    thumb_order: Mutex<std::collections::VecDeque<String>>,
+    thumb_loader: ThumbLoader,
     lib_loading: Arc<Mutex<Option<LibPayload>>>,
     set_idx: HashMap<String, usize>,
     loading: bool,
@@ -1253,7 +1257,7 @@ impl App {
 
             menu_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.0)),
             menu_scroll: gpui::ScrollHandle::new(),
-            queue_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(300.0)),
+            queue_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(168.0)),
             settings_list: gpui::ListState::new(1, gpui::ListAlignment::Top, px(200.0)),
             settings_scroll: gpui::ScrollHandle::new(),
             about_thanks_scroll: gpui::ScrollHandle::new(),
@@ -1270,8 +1274,7 @@ impl App {
             )),
             hero: HashMap::new(),
             hero_order: std::collections::VecDeque::new(),
-            thumbs: Mutex::new(HashMap::new()),
-            thumb_order: Mutex::new(std::collections::VecDeque::new()),
+            thumb_loader: ThumbLoader::new(),
             lib_loading: Arc::new(Mutex::new(None)),
             set_idx: HashMap::new(),
             loading: false,
@@ -1279,7 +1282,7 @@ impl App {
             last_ui: (u64::MAX, false, u64::MAX),
             open_menu: None,
             lib_scroll: gpui::UniformListScrollHandle::default(),
-            lib_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(300.0)),
+            lib_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(168.0)),
             queue_scroll: gpui::UniformListScrollHandle::default(),
             expanded_row: None,
             lib_chips_h: std::cell::Cell::new(LIB_CHIPS_FALLBACK_H),
@@ -1416,7 +1419,6 @@ impl App {
                         }
                     }
                     LibPayload {
-                        thumbs: HashMap::new(),
                         status_line: crate::tf!("fmt.library_count", n = all.len()),
                         lib,
                         all_rows: all,
@@ -1426,7 +1428,6 @@ impl App {
                     }
                 }
                 Some(Err(e)) => LibPayload {
-                    thumbs: HashMap::new(),
                     lib: Arc::new(crate::lazer::LazerLibrary::default()),
                     all_rows: Vec::new(),
                     collections: Vec::new(),
@@ -1435,7 +1436,6 @@ impl App {
                     status_line: crate::tf!("fmt.library_failed", err = e),
                 },
                 None => LibPayload {
-                    thumbs: HashMap::new(),
                     lib: Arc::new(crate::lazer::LazerLibrary::default()),
                     all_rows: Vec::new(),
                     collections: Vec::new(),
@@ -1448,23 +1448,20 @@ impl App {
         });
     }
 
-    /// 缩略图按需生成(64px),结果缓存;渲染时只处理可见行。
-    fn thumb_of(&self, set_id: &str) -> Option<Arc<gpui::Image>> {
-        if let Some(v) = self.thumbs.lock().unwrap().get(set_id) {
-            return v.clone();
-        }
-        // 只解码当前可见行;超出上限按插入顺序淘汰最旧的
-        let img = self.cover_paths.get(set_id).and_then(|p| thumb_at(p, 64));
-        if img.is_some() {
-            let mut cache = self.thumbs.lock().unwrap();
-            let mut order = self.thumb_order.lock().unwrap();
-            if cache.len() >= 120 {
-                if let Some(old) = order.pop_front() {
-                    cache.remove(&old);
-                }
-            }
-            cache.insert(set_id.to_string(), img.clone());
-            order.push_back(set_id.to_string());
+    /// 缩略图异步按需生成(64px `RenderImage`),渲染线程仅 `O(1)` 查缓存或入栈,零卡顿。
+    fn thumb_of(&self, set_id: &str) -> Option<Arc<gpui::RenderImage>> {
+        self.thumb_loader
+            .get_or_request(set_id, self.cover_paths.get(set_id).map(PathBuf::as_path))
+            .0
+    }
+
+    /// 在具备 `Window` 的列表渲染回调中查缩略图:未命中并新入栈时主动请求下一帧以尽快显示。
+    fn thumb_of_in(&self, window: &mut Window, set_id: &str) -> Option<Arc<gpui::RenderImage>> {
+        let (img, queued) = self
+            .thumb_loader
+            .get_or_request(set_id, self.cover_paths.get(set_id).map(PathBuf::as_path));
+        if queued {
+            window.request_animation_frame();
         }
         img
     }
@@ -3424,8 +3421,7 @@ impl App {
 
     /// 放掉界面上的解码封面。曲库索引留下,否则托盘切歌和再打开窗口都要重读 realm。
     fn release_ui_caches(&mut self) {
-        self.thumbs.lock().unwrap().clear();
-        self.thumb_order.lock().unwrap().clear();
+        self.thumb_loader.clear();
         self.hero.clear();
         self.hero_order.clear();
         #[cfg(windows)]
@@ -3447,6 +3443,14 @@ impl App {
     /// 刷新播放状态(定时器调用);返回是否需要重绘。
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
+        // 释放被淘汰/清空的 GPU 缩略图纹理,避免显存泄露
+        for img in self.thumb_loader.take_evicted() {
+            cx.drop_image(img, None);
+        }
+        // 后台刚解码完新缩略图:标记本帧重绘
+        if self.thumb_loader.take_dirty() {
+            dirty = true;
+        }
         // 拖动结束后再清"拖动期间保留"的滚动条高亮(松手瞬间拖动可能还没结束)
         if self.sb_sticky.get().is_some() && !cx.has_active_drag() {
             self.sb_sticky.set(None);
@@ -3504,12 +3508,7 @@ impl App {
             self.skins = p.skins;
             self.status_line = p.status_line;
             self.loading = false;
-            {
-                let mut cache = self.thumbs.lock().unwrap();
-                for (k, v) in p.thumbs {
-                    cache.insert(k, v);
-                }
-            }
+            self.thumb_loader.clear();
             self.hero.clear();
             self.apply_filter();
             if let Some((set_id, sha2, mods)) = self.pending_play.take() {
@@ -3874,6 +3873,181 @@ fn thumb_at(path: &Path, size: u32) -> Option<Arc<gpui::Image>> {
     )))
 }
 
+/// 后台解码并缩放到 `size`,直接转为 GPUI `RenderImage`(BGRA 帧),
+/// 省掉二次 PNG 编码+GPUI 再解码的 CPU 开销。
+fn thumb_render_at(path: &Path, size: u32) -> Option<Arc<gpui::RenderImage>> {
+    let data = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&data).ok()?;
+    let mut rgba = img.thumbnail(size, size).into_rgba8();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])))
+}
+
+struct ThumbCache {
+    map: HashMap<String, Option<Arc<gpui::RenderImage>>>,
+    order: std::collections::VecDeque<String>,
+    evicted: Vec<Arc<gpui::RenderImage>>,
+}
+
+struct ThumbQueue {
+    stack: std::collections::VecDeque<(String, PathBuf)>,
+    pending: HashSet<String>,
+    active: usize,
+}
+
+struct ThumbShared {
+    cache: Mutex<ThumbCache>,
+    queue: Mutex<ThumbQueue>,
+    cv: std::sync::Condvar,
+    dirty: std::sync::atomic::AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// 有界 LIFO 后台封面缩略图加载器:UI 渲染线程永远无阻塞(`O(1)` 查缓存或入栈)。
+#[derive(Clone)]
+struct ThumbLoader {
+    shared: Arc<ThumbShared>,
+}
+
+impl ThumbLoader {
+    fn new_inert() -> Self {
+        Self {
+            shared: Arc::new(ThumbShared {
+                cache: Mutex::new(ThumbCache {
+                    map: HashMap::new(),
+                    order: std::collections::VecDeque::new(),
+                    evicted: Vec::new(),
+                }),
+                queue: Mutex::new(ThumbQueue {
+                    stack: std::collections::VecDeque::new(),
+                    pending: HashSet::new(),
+                    active: 0,
+                }),
+                cv: std::sync::Condvar::new(),
+                dirty: std::sync::atomic::AtomicBool::new(false),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn new() -> Self {
+        let loader = Self::new_inert();
+        for i in 0..THUMB_WORKERS {
+            let shared = Arc::clone(&loader.shared);
+            let _ = std::thread::Builder::new()
+                .name(format!("aria-thumb-{i}"))
+                .spawn(move || loop {
+                    let (set_id, path, gen_id) = {
+                        let mut q = shared.queue.lock().unwrap();
+                        while q.stack.is_empty() {
+                            q = shared.cv.wait(q).unwrap();
+                        }
+                        // LIFO:优先解码最新可见行
+                        let (set_id, path) = q.stack.pop_back().unwrap();
+                        q.active += 1;
+                        let gen_id = shared.generation.load(std::sync::atomic::Ordering::Acquire);
+                        (set_id, path, gen_id)
+                    };
+                    let img = thumb_render_at(&path, 64);
+                    let gen_now = shared.generation.load(std::sync::atomic::Ordering::Acquire);
+                    if gen_now == gen_id {
+                        let mut c = shared.cache.lock().unwrap();
+                        if !c.map.contains_key(&set_id) {
+                            c.order.push_back(set_id.clone());
+                        }
+                        c.map.insert(set_id.clone(), img);
+                        while c.map.len() > THUMB_CACHE_CAP {
+                            let Some(old_id) = c.order.pop_front() else {
+                                break;
+                            };
+                            if let Some(Some(old_img)) = c.map.remove(&old_id) {
+                                c.evicted.push(old_img);
+                            }
+                        }
+                        shared.dirty.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let mut q = shared.queue.lock().unwrap();
+                    q.active = q.active.saturating_sub(1);
+                    if shared.generation.load(std::sync::atomic::Ordering::Acquire) == gen_id {
+                        q.pending.remove(&set_id);
+                    }
+                });
+        }
+        loader
+    }
+
+    /// 命中缓存直接返回 `(cached, false)`;未命中且有封面路径则入栈返回 `(None, true)`。
+    fn get_or_request(
+        &self,
+        set_id: &str,
+        path: Option<&Path>,
+    ) -> (Option<Arc<gpui::RenderImage>>, bool) {
+        if let Some(v) = self.shared.cache.lock().unwrap().map.get(set_id) {
+            return (v.clone(), false);
+        }
+        let Some(path) = path else {
+            return (None, false);
+        };
+        let mut q = self.shared.queue.lock().unwrap();
+        if !q.pending.contains(set_id) {
+            if q.stack.len() >= THUMB_QUEUE_CAP {
+                if let Some((old_id, _)) = q.stack.pop_front() {
+                    q.pending.remove(&old_id);
+                }
+            }
+            q.pending.insert(set_id.to_string());
+            q.stack.push_back((set_id.to_string(), path.to_path_buf()));
+            self.shared.cv.notify_one();
+        }
+        (None, true)
+    }
+
+    fn has_pending(&self) -> bool {
+        if self.shared.dirty.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        let q = self.shared.queue.lock().unwrap();
+        !q.stack.is_empty() || q.active > 0
+    }
+
+    fn take_dirty(&self) -> bool {
+        self.shared
+            .dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn take_evicted(&self) -> Vec<Arc<gpui::RenderImage>> {
+        let mut c = self.shared.cache.lock().unwrap();
+        std::mem::take(&mut c.evicted)
+    }
+
+    fn clear(&self) {
+        self.shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            q.stack.clear();
+            q.pending.clear();
+        }
+        {
+            let mut guard = self.shared.cache.lock().unwrap();
+            let c = &mut *guard;
+            for (_, v) in c.map.drain() {
+                if let Some(img) = v {
+                    c.evicted.push(img);
+                }
+            }
+            c.order.clear();
+        }
+        self.shared
+            .dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 拉起壁纸子进程。
 fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCtl> {
     let exe = std::env::current_exe().ok()?;
@@ -4110,7 +4284,7 @@ impl Render for App {
         // 只有在"正在播放"或拖动动画未收敛时才需要连续出帧。
         // 其余时间交给事件驱动:悬停动画由 AnimationElement 自己请求帧,
         // 不需要整页每帧重绘 —— 否则设置/关于页的悬停过渡会被挤掉帧。
-        if (self.playing && !self.awaiting_start) || drag_anim {
+        if (self.playing && !self.awaiting_start) || drag_anim || self.thumb_loader.has_pending() {
             window.request_animation_frame();
         }
         // 窗口尺寸变化(放大/缩小)时强制重新测量列表,否则虚拟列表沿用旧的测量结果,
@@ -5141,7 +5315,7 @@ impl App {
             Self::reset_list_keep_scroll(&self.lib_list, item_count);
         }
         let entity = cx.entity();
-        let list = gpui::list(self.lib_list.clone(), move |ix, _w, cx| {
+        let list = gpui::list(self.lib_list.clone(), move |ix, w, cx| {
             let app = entity.read(cx);
             let (ri, is_chips) = match exp_row {
                 // 展开行的下一项是难度块
@@ -5156,7 +5330,7 @@ impl App {
             if is_chips {
                 Self::lib_chips_el(app, &entity, &row.set_id)
             } else {
-                Self::lib_row_el(app, &entity, row)
+                Self::lib_row_el(app, &entity, w, row)
             }
         })
         .w_full()
@@ -5563,11 +5737,16 @@ impl App {
             .into_any_element()
     }
 
-    fn lib_row_el(app: &App, entity: &gpui::Entity<App>, r: &Row) -> gpui::AnyElement {
+    fn lib_row_el(
+        app: &App,
+        entity: &gpui::Entity<App>,
+        window: &mut Window,
+        r: &Row,
+    ) -> gpui::AnyElement {
         let set_id = r.set_id.clone();
         let previewing = app.preview.as_ref().is_some_and(|(id, _)| id == &set_id);
         let expanded = app.expanded.as_deref() == Some(set_id.as_str());
-        let cover = app.thumb_of(&set_id);
+        let cover = app.thumb_of_in(window, &set_id);
         let e1 = entity.clone();
         let e2 = entity.clone();
         let e3 = entity.clone();
@@ -5644,7 +5823,7 @@ impl App {
                         });
                     })
                     .child(match cover {
-                        Some(img) => gpui::img(gpui::ImageSource::Image(img))
+                        Some(img) => gpui::img(gpui::ImageSource::Render(img))
                             .w_full()
                             .h_full()
                             .object_fit(gpui::ObjectFit::Cover)
@@ -6240,7 +6419,7 @@ impl App {
         // - 被拖行留作透明占位,由 `list_box` 底层渲染平滑滑行的「预览插入槽」;
         // - 其余行通过 `drag_row_offsets` 做阻尼平滑滑移,且离开原位后在原位叠一层
         //   清晰的「原位标记」,确保起拖与移动全程都能一眼看清原位与目标位。
-        let list = gpui::list(self.queue_list.clone(), move |i, _w, cx| {
+        let list = gpui::list(self.queue_list.clone(), move |i, w, cx| {
             let app = entity.read(cx);
             let Some(t) = app.queue.get(i) else {
                 return div().into_any_element();
@@ -6294,7 +6473,7 @@ impl App {
                 .map(|b| b.length_ms)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(t.length_ms);
-            let cover = app.thumb_of(&t.set_id);
+            let cover = app.thumb_of_in(w, &t.set_id);
             let selected = app.selected.contains(&i);
             let playing = i == app.pos;
             let previewing = app.preview.as_ref().is_some_and(|(id, _)| id == &t.set_id);
@@ -6436,7 +6615,7 @@ impl App {
                         .overflow_hidden()
                         .rounded_md()
                         .child(match cover {
-                            Some(img) => gpui::img(gpui::ImageSource::Image(img))
+                            Some(img) => gpui::img(gpui::ImageSource::Render(img))
                                 .w_full()
                                 .h_full()
                                 .object_fit(gpui::ObjectFit::Cover)
@@ -6596,7 +6775,7 @@ impl App {
                                         .overflow_hidden()
                                         .opacity(0.55)
                                         .child(match ghost_cover {
-                                            Some(img) => gpui::img(gpui::ImageSource::Image(img))
+                                            Some(img) => gpui::img(gpui::ImageSource::Render(img))
                                                 .w_full()
                                                 .h_full()
                                                 .object_fit(gpui::ObjectFit::Cover)
@@ -10194,6 +10373,55 @@ mod drag_slot_tests {
         assert_eq!(empty.max_scroll(600.0), 0.0);
         assert_eq!(empty.offset_to_px(5, 10.0), 0.0);
         assert_eq!(empty.px_to_offset(120.0), (0, 0.0));
+    }
+
+    #[test]
+    fn thumb_queue_lifo_and_bounded() {
+        let loader = ThumbLoader::new_inert();
+        // 1. 无路径不入队
+        assert_eq!(loader.get_or_request("missing", None).1, false);
+        assert!(!loader.has_pending());
+
+        // 2. 入队超过 THUMB_QUEUE_CAP:仅保留最新的 THUMB_QUEUE_CAP 项且不重复入队
+        let total = THUMB_QUEUE_CAP + 12;
+        for i in 0..total {
+            let id = format!("s{i}");
+            let p = PathBuf::from(format!("/tmp/cover_{i}.png"));
+            assert!(loader.get_or_request(&id, Some(&p)).1);
+            // 重复请求同一个 set_id 应被 pending 去重,不占队列槽位
+            let _ = loader.get_or_request(&id, Some(&p));
+        }
+        {
+            let mut q = loader.shared.queue.lock().unwrap();
+            assert_eq!(q.stack.len(), THUMB_QUEUE_CAP);
+            assert_eq!(q.pending.len(), THUMB_QUEUE_CAP);
+            assert!(!q.pending.contains("s0"));
+            assert!(q.pending.contains(&format!("s{}", total - 1)));
+            // LIFO:栈顶是最晚请求的条目
+            let (top_id, _) = q.stack.pop_back().unwrap();
+            assert_eq!(top_id, format!("s{}", total - 1));
+        }
+
+        // 3. clear() 递增 generation,清空队列与缓存,并把已缓存的 Some(img) 移入 evicted 待释放
+        let dummy = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(2, 2),
+        )]));
+        {
+            let mut c = loader.shared.cache.lock().unwrap();
+            c.map.insert("cached".to_string(), Some(dummy));
+            c.order.push_back("cached".to_string());
+        }
+        loader.clear();
+        assert_eq!(
+            loader
+                .shared
+                .generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert!(!loader.has_pending());
+        assert_eq!(loader.take_evicted().len(), 1);
+        assert!(loader.take_evicted().is_empty());
     }
 
     /// 快捷键捕获:gpui 的按键事件 → 快捷键文本,且必须能被真正注册用的解析器接受。
