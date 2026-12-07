@@ -18,13 +18,14 @@ use crate::loader::{Library, LoadedWall};
 use crate::win;
 use osu_replay_render::draw::{Atlas, DrawList};
 use osu_replay_render::scene::{Assets, SceneState};
-use osu_replay_render::storyboard::{self, Assets as SbAssets, StoryboardLayer};
+use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer};
 use osu_replay_render::surface::SurfaceRenderer;
 use osu_replay_render::{build_atlas, game, skin, CLEAR, Fonts, StoryboardSlots};
 use std::collections::HashMap;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -669,7 +670,8 @@ pub fn main() -> i32 {
     };
     let proxy = event_loop.create_proxy();
     let cmd_inbox = Arc::new(Mutex::new(Vec::<Command>::new()));
-    spawn_stdin_reader(proxy.clone(), cmd_inbox.clone());
+    let cancel_gen = Arc::new(AtomicU64::new(0));
+    spawn_stdin_reader(proxy.clone(), cmd_inbox.clone(), cancel_gen.clone());
 
     // 清理上次会话残留的预处理临时文件(崩溃/断电未及删除的)
     if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
@@ -687,7 +689,7 @@ pub fn main() -> i32 {
     let audio_device = std::env::var("ARIA_AUDIO_DEVICE")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut app = WallApp::new(out, proxy, audio_device, preview, kde_output, cmd_inbox);
+    let mut app = WallApp::new(out, proxy, audio_device, preview, kde_output, cmd_inbox, cancel_gen);
     app.rebuild_audio();
     // 设备热拔插事件(kira → wasapi-rs → WASAPI):插回/默认切换即时
     // 响应;订阅失败时内部的轮询探测兜底仍在
@@ -768,6 +770,12 @@ enum UserEvent {
     /// stdin 有命令进了 [`WallApp::cmd_inbox`]。一次唤醒可以排进多条,
     /// 处理时整表取走,连续的 Load 只留最后一首。
     CmdPending,
+    /// 后台加载线程完成 CPU/IO/解析/图集准备,回投事件循环做 GPU 收尾并起播。
+    LoadPrepared {
+        seq: u64,
+        generation: u64,
+        outcome: Result<Box<PreparedLoad>, String>,
+    },
     /// 音频管线异步构建完成(挂到事件循环后接管播放)。
     /// `seq` = 构建序号:超时后重发的构建会作废在途结果。
     AudioBuilt { seq: u64, out: Option<AudioOut> },
@@ -775,7 +783,42 @@ enum UserEvent {
     AudioDevices(Vec<crate::audio::AudioDeviceEvent>),
 }
 
-fn spawn_stdin_reader(proxy: EventLoopProxy<UserEvent>, inbox: Arc<Mutex<Vec<Command>>>) {
+/// 渲染会话的纯 CPU 阶段准备结果(可安全跨越线程到事件循环)。
+struct RenderCpuPrep {
+    sb_parsed: Option<ParsedStoryboard>,
+    sb_samples: Vec<(f32, f32, kira::sound::static_sound::StaticSoundData)>,
+    atlas: Atlas,
+    fonts: Fonts,
+    has_bg: bool,
+    scene_wh: (u32, u32),
+    sb_slot: (u32, u32),
+}
+
+enum GpuFinalize {
+    Ready(RenderSession),
+    Cancelled(Option<Sink>),
+}
+
+struct PreparedLoad {
+    p: LoadParams,
+    source: MapSource,
+    game_data: game::GameData,
+    resolved_skin: skin::ResolvedSkin,
+    audio_path: Option<PathBuf>,
+    track_duration_ms: f32,
+    effective_start: f32,
+    hs_events: Vec<osu_replay_render::hitsound::HitsoundEvent>,
+    loop_events: Vec<osu_replay_render::hitsound::LoopSoundEvent>,
+    hs_slots: Vec<(osu_replay_render::hitsound::SampleSlot, bool)>,
+    hs_sounds: HashMap<(osu_replay_render::hitsound::SampleSlot, bool), kira::sound::static_sound::StaticSoundData>,
+    render_cpu: Option<RenderCpuPrep>,
+}
+
+fn spawn_stdin_reader(
+    proxy: EventLoopProxy<UserEvent>,
+    inbox: Arc<Mutex<Vec<Command>>>,
+    cancel_gen: Arc<AtomicU64>,
+) {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -786,7 +829,15 @@ fn spawn_stdin_reader(proxy: EventLoopProxy<UserEvent>, inbox: Arc<Mutex<Vec<Com
             }
             match serde_json::from_str::<Command>(line) {
                 Ok(cmd) => {
-                    inbox.lock().unwrap().push(cmd);
+                    let bump = matches!(cmd, Command::Load { .. } | Command::Unload | Command::Quit);
+                    {
+                        let mut guard = inbox.lock().unwrap();
+                        guard.push(cmd);
+                        if bump {
+                            // 读入瞬间立即递增取消代号,正在后台解析/预热的旧 Load 秒停
+                            cancel_gen.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                     if proxy.send_event(UserEvent::CmdPending).is_err() {
                         return;
                     }
@@ -795,6 +846,7 @@ fn spawn_stdin_reader(proxy: EventLoopProxy<UserEvent>, inbox: Arc<Mutex<Vec<Com
             }
         }
         // EOF:父进程退出或关闭了管道
+        cancel_gen.fetch_add(1, Ordering::SeqCst);
         let _ = proxy.send_event(UserEvent::Cmd(Command::Quit));
     });
 }
@@ -1199,7 +1251,7 @@ fn scene_size(desk_w: u32, desk_h: u32) -> (u32, u32) {
 struct WallApp {
     out: Arc<Out>,
     proxy: EventLoopProxy<UserEvent>,
-    library: Library,
+    library: Arc<Mutex<Library>>,
     last_load: Option<LoadParams>,
     /// 当前曲目的音频文件(循环重播用)。
     audio_path: Option<PathBuf>,
@@ -1319,14 +1371,14 @@ struct WallApp {
     /// 采样解码缓存((皮肤/谱面身份, 槽位) → wav 字节;None = 该槽位
     /// 静音)。解析链含谱面文件层,同谱面(重播/重载)零重解;换谱面按
     /// 需重解 —— mp3/ogg 走进程内 symphonia,每槽位毫秒级。
-    sample_cache: HashMap<(String, String), Option<Vec<u8>>>,
+    sample_cache: Arc<Mutex<HashMap<(String, String), Option<Vec<u8>>>>>,
     /// 进度条/状态上报的曲目时长(ms):优先 BGM 音频真实时长(谱面最后
     /// 物件时间通常比歌短一截),探测失败回退物件时长。
     track_duration_ms: f32,
     /// 音效偏移(ms):正值 = 提前,负值 = 延后(相对 BGM)。
     audio_offset_ms: f32,
     /// BGM 时长探测缓存((路径, 大小) → ms;None = 探测失败)。
-    dur_cache: HashMap<(PathBuf, u64), Option<f64>>,
+    dur_cache: Arc<Mutex<HashMap<(PathBuf, u64), Option<f64>>>>,
     /// 渲染模式(运行期单一真相;派生 pure/遮挡行为)。
     render_mode: RenderMode,
     /// 遮挡触发的播放暂停(FsPause/FsSleep):可见恢复时自动续播;
@@ -1393,6 +1445,9 @@ struct WallApp {
     /// stdin 命令队列。读取线程只往里推,事件循环整表取走。连续 Load
     /// 合并成最后一首,避免每首都走完谱面解析、音效解码和 GPU 构建。
     cmd_inbox: Arc<Mutex<Vec<Command>>>,
+    /// 切歌取消代号:stdin 线程写入 Load/Unload/Quit 时递增,后台线程与
+    /// GPU 预热/预取据此无条件立即中止旧加载。
+    cancel_gen: Arc<AtomicU64>,
     /// 图集边长上限,首次切歌时探测一次。每次切歌都新建 wgpu Instance
     /// 去问这个数,会把 DXGI 适配器枚举的开销叠上去。
     atlas_limit: u32,
@@ -1406,11 +1461,12 @@ impl WallApp {
         preview: Option<(u32, u32)>,
         kde_output: bool,
         cmd_inbox: Arc<Mutex<Vec<Command>>>,
+        cancel_gen: Arc<AtomicU64>,
     ) -> WallApp {
         WallApp {
             out,
             proxy,
-            library: Library::new(),
+            library: Arc::new(Mutex::new(Library::new())),
             last_load: None,
             audio_path: None,
             hs_events: Vec::new(),
@@ -1484,10 +1540,10 @@ impl WallApp {
             last_stretch: None,
             user_paused: false,
             audio_pending: false,
-            sample_cache: HashMap::new(),
+            sample_cache: Arc::new(Mutex::new(HashMap::new())),
             track_duration_ms: 0.0,
             audio_offset_ms: 0.0,
-            dur_cache: HashMap::new(),
+            dur_cache: Arc::new(Mutex::new(HashMap::new())),
             render_mode: RenderMode::AutoPause,
             fs_paused: false,
             ffmpeg_bin: None,
@@ -1509,6 +1565,7 @@ impl WallApp {
             refresh_hz: 60,
             load_seq: 0,
             cmd_inbox,
+            cancel_gen,
             atlas_limit: 0,
         }
     }
@@ -1530,38 +1587,10 @@ impl WallApp {
             .any(|c| matches!(c, Command::Load { .. }))
     }
 
-    /// 取走当前积压的命令。连续 Load 只保留最后一条。
+    /// 取走当前积压的命令。所有被后续 Load 取代的早期 Load 全部丢弃(即便中间夹了 setter 命令)。
     fn drain_commands(&mut self) -> Vec<Command> {
         let batch = std::mem::take(&mut *self.cmd_inbox.lock().unwrap());
-        if batch.is_empty() {
-            return batch;
-        }
-        let mut out = Vec::with_capacity(batch.len());
-        let mut load: Option<Command> = None;
-        let mut skipped = 0u32;
-        for cmd in batch {
-            match cmd {
-                Command::Load { .. } => {
-                    if load.is_some() {
-                        skipped += 1;
-                    }
-                    load = Some(cmd);
-                }
-                other => {
-                    if let Some(pending) = load.take() {
-                        out.push(pending);
-                    }
-                    out.push(other);
-                }
-            }
-        }
-        if let Some(pending) = load {
-            out.push(pending);
-        }
-        if skipped > 0 {
-            log::info!("[load] 合并连续切歌,跳过中间 {skipped} 首");
-        }
-        out
+        coalesce_commands(batch)
     }
 
     /// 曲目时长(引擎最后快照 + 1s 收尾)。
@@ -1572,272 +1601,282 @@ impl WallApp {
             .unwrap_or(f32::MAX)
     }
 
-    fn apply_load(&mut self, event_loop: &ActiveEventLoop, p: LoadParams) {
-        if self.newer_load_waiting() {
+    fn apply_load(&mut self, event_loop: &ActiveEventLoop, p: LoadParams, internal_reload: bool) {
+        if !internal_reload && self.newer_load_waiting() {
             log::info!("[load] 跳过已被后续切歌取代的加载");
             return;
         }
         let mut p = p;
         p.start = p.start.max(0.0);
-        self.user_paused = false; // 换曲/重载 = 新的播放意图
-        self.load_seq += 1; // 作废在途的后台补算等任务
+        // 内部重载(Command::Reload 等)不经 stdin 读取线程,这里主动推进取消代号,
+        // 作废尚未落地的旧 Load 后台线程。
+        let my_gen = if internal_reload {
+            self.cancel_gen.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+        } else {
+            self.cancel_gen.load(Ordering::SeqCst)
+        };
+        if !internal_reload {
+            self.user_paused = false; // 换曲 = 新的播放意图
+        }
+        self.load_seq += 1; // 作废在途的后台载入/PP 补算等任务
+        let seq = self.load_seq;
         self.last_load = Some(p.clone());
-        // 淡出旧曲 BGM(只动 BGM,音效不参与;与下方载入耗时重叠,
-        // 换曲/重载过渡无硬切)
+        self.looping = p.loop_playback;
+        self.start_from_preview = p.start_from_preview;
+        // 淡出旧曲 BGM(只动 BGM,音效不参与;与下方异步载入并行,换曲过渡无硬切)
         if self.fade_audio {
             if let Some(out) = &mut self.audio {
                 out.fade_out(800.0);
             }
         }
 
-        // ---- 谱面来源:虚拟文件表(lazer 零拷贝,直读 blob)或普通路径 ----
-        // 加载路径上的任何 panic 都转成 Error 事件,避免壁纸进程整个崩溃;
-        // 失败保留旧会话,不出现"点了没反应"。
-        let source = if let Some(manifest) = p.manifest.clone() {
-            let files = VirtualFiles::new(&manifest);
-            let map_path = PathBuf::from(&p.path);
-            match std::fs::read_to_string(&map_path) {
-                Ok(text) => MapSource::Virtual { text, files },
+        // 若需要渲染,在主线程先保证窗口/desk 尺寸已就绪并取好图集上限,
+        // 随后将全部重 CPU/IO/解码/解包/ffprobe 工作丢到后台线程,主循环零阻塞。
+        let render_cfg = if self.render_desired() {
+            match self.ensure_window_for_load(event_loop) {
+                Ok(()) => {
+                    let wh = self.desired_scene_size();
+                    let atlas_max = self.atlas_limit();
+                    Some((wh.0, wh.1, atlas_max))
+                }
                 Err(e) => {
-                    self.out.send(&Event::Error {
-                        message: format!("读取谱面失败 {}: {e}", map_path.display()),
-                    });
-                    return;
+                    if !e.is_empty() {
+                        self.out.send(&Event::Error { message: e });
+                    }
+                    None
                 }
             }
         } else {
-            let loaded: anyhow::Result<LoadedWall> =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.library.load(&p.path, p.diff.as_deref())
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("加载谱面时发生内部错误")));
-            match loaded {
-                Ok(l) => MapSource::Path { map_path: l.map_path },
-                Err(e) => {
-                    self.out.send(&Event::Error { message: format!("{e:#}") });
-                    return;
-                }
-            }
+            None
         };
 
-        // ---- autoplay 会话 ----
-        let map_str = p.path.clone();
-        log::info!("[load] 解析谱面: {}", basename_of(&map_str));
-        // PP/星级时间线按 PP 开关计算(rosu-pp 全程计算可观):HUD 只管
-        // 显隐 —— 加载时 HUD 关、PP 开也照算,播放途中开 HUD 即有数据;
-        // PP 关加载的谱面,途中开 PP 会立即后台补算热注入(SetPp)。
-        let with_pp = self.pp_display;
-        let game_result = match &source {
-            MapSource::Path { map_path, .. } => {
-                game::load_autoplay(&map_path.to_string_lossy(), p.mods, p.hidden, with_pp)
+        let proxy = self.proxy.clone();
+        let cancel_gen = self.cancel_gen.clone();
+        let library = self.library.clone();
+        let sample_cache = self.sample_cache.clone();
+        let dur_cache = self.dur_cache.clone();
+        let pp_display = self.pp_display;
+        let ffprobe_bin = self.ffprobe_bin.clone();
+        let want_dup = self.wants_duplicate_sink();
+        let monitor_sizes: Vec<(u32, u32)> = if want_dup {
+            #[cfg(windows)]
+            {
+                self.host
+                    .map(|h| {
+                        win::monitor_rects_in_parent(h.parent)
+                            .into_iter()
+                            .map(|(_, _, mw, mh)| (mw, mh))
+                            .collect()
+                    })
+                    .unwrap_or_default()
             }
-            MapSource::Virtual { text, .. } => {
-                game::load_autoplay_content(text, p.mods, p.hidden, with_pp)
+            #[cfg(not(windows))]
+            {
+                Vec::new()
             }
-        };
-        let mut game_data = match game_result {
-            Ok(g) => g,
-            Err(e) => {
-                self.out.send(&Event::Error { message: format!("解析谱面失败: {e}") });
-                return;
-            }
-        };
-        if self.newer_load_waiting() {
-            log::info!("[load] 解析期间又切歌,放弃本次");
-            return;
-        }
-        log::info!("[load] 音频/背景/storyboard 解析");
-
-        // 相对名 → 实际路径:虚拟表按名解析(大小写不敏感);普通路径流
-        // 落谱面所在目录(NTFS 大小写不敏感)。
-        let resolve = |name: &str| -> Option<PathBuf> {
-            match &source {
-                MapSource::Path { map_path, .. } => {
-                    let cand = map_path
-                        .parent()
-                        .map(|d| d.join(name))
-                        .unwrap_or_else(|| PathBuf::from(name));
-                    cand.is_file().then_some(cand)
-                }
-                MapSource::Virtual { files, .. } => files.resolve(name),
-            }
+        } else {
+            Vec::new()
         };
 
-        // 音频:谱面自己声明的 AudioFilename(虚拟流 = blob 路径,kira 按
-        // 内容嗅探解码,与扩展名无关)
-        self.audio_path = game_data
-            .map_audio
-            .as_ref()
-            .and_then(|name| resolve(name))
-            .filter(|cand| {
-                if cand.is_file() {
-                    true
-                } else {
-                    log::warn!("音频文件缺失: {}", cand.display());
-                    false
+        let _ = std::thread::Builder::new()
+            .name("aria-load".into())
+            .spawn(move || {
+                let is_cancelled = || cancel_gen.load(Ordering::Acquire) != my_gen;
+                let res = run_load_worker(
+                    p,
+                    pp_display,
+                    ffprobe_bin,
+                    render_cfg,
+                    monitor_sizes,
+                    library,
+                    sample_cache,
+                    dur_cache,
+                    &is_cancelled,
+                );
+                match res {
+                    Ok(Some(prepared)) => {
+                        if !is_cancelled() {
+                            let _ = proxy.send_event(UserEvent::LoadPrepared {
+                                seq,
+                                generation: my_gen,
+                                outcome: Ok(Box::new(prepared)),
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        log::info!("[load] 后台加载已被新切歌打断");
+                    }
+                    Err(msg) => {
+                        if !is_cancelled() {
+                            let _ = proxy.send_event(UserEvent::LoadPrepared {
+                                seq,
+                                generation: my_gen,
+                                outcome: Err(msg),
+                            });
+                        }
+                    }
                 }
             });
+    }
 
-        // 皮肤目录(lazer 挂载 / stable;None = 内置 Argon)。
-        // 纯净模式同样加载:打击音效采样解析走皮肤。
-        let resolved_skin = match skin::load_skin(p.skin.as_deref().map(std::path::Path::new)) {
-            Ok(s) => s,
+    fn finish_load(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        seq: u64,
+        my_gen: u64,
+        outcome: Result<Box<PreparedLoad>, String>,
+    ) {
+        let is_stale = |this: &WallApp| {
+            seq != this.load_seq
+                || this.cancel_gen.load(Ordering::Acquire) != my_gen
+                || this.newer_load_waiting()
+        };
+        if is_stale(self) {
+            log::info!("[load] 丢弃过期的后台加载结果");
+            return;
+        }
+        let prepared = match outcome {
+            Ok(p) => *p,
             Err(e) => {
-                self.out.send(&Event::Error { message: format!("加载皮肤失败: {e}") });
+                if !e.is_empty() && !is_stale(self) {
+                    self.out.send(&Event::Error { message: e });
+                }
                 return;
             }
         };
 
-        // 打击音效:事件表 + 循环音事件,采样预解码;播放头
-        // 跨过事件即触发 —— 与画面共用同一时钟,天然无偏移。纯净模式与
-        // 完整模式共用这一套。采样解析按 lazer 层级:谱面自带文件
-        // (LegacyBeatmapSkin,开关控制)→ 皮肤 → 内置默认。
-        let hs_events =
-            osu_replay_render::hitsound::collect_events(&game_data, &game_data.sample_data);
-        let loop_events =
-            osu_replay_render::hitsound::collect_loop_events(&game_data, &game_data.sample_data);
-        let beatmap_store: Option<Box<dyn osu_replay_render::hitsound::BeatmapSampleStore>> =
-            if p.beatmap_hitsounds {
-                match &source {
-                    MapSource::Path { map_path } => map_path.parent().map(|dir| {
-                        Box::new(osu_replay_render::hitsound::DirectorySampleStore::new(dir))
-                            as Box<dyn osu_replay_render::hitsound::BeatmapSampleStore>
-                    }),
-                    MapSource::Virtual { files, .. } => Some(Box::new(VirtualSampleStore {
-                        files: files.clone(),
-                    })),
-                }
-            } else {
-                None
-            };
-        let mut slots: Vec<(osu_replay_render::hitsound::SampleSlot, bool)> = hs_events
-            .iter()
-            .map(|e| (e.slot(), e.layered))
-            .chain(loop_events.iter().map(|e| (e.slot(), e.layered)))
-            .collect();
-        slots.sort_by_key(|(s, layered)| format!("{s:?}{layered}"));
-        slots.dedup();
-        // 留存槽位表:谱面音效运行期热切换按它整表重解析(含解析失败的
-        // 槽位,开关换层后结论可能不同)。`layered` 一起留存:同一槽位在
-        // `LayeredHitSounds: 0` 下普通/附带两版结论不同。
-        self.hs_slots = slots.clone();
-        if self.sample_cache.len() > 192 {
-            let marker = p.path.as_str();
-            self.sample_cache.retain(|(k, _), _| k.contains(marker));
-        }
-        let mut hs_sounds = HashMap::new();
-        for (slot, layered) in slots {
-            let bytes = {
-                let mut cache = std::mem::take(&mut self.sample_cache);
-                // 谱面身份入 key:采样解析现在依赖谱面文件(同槽位不同
-                // 谱面的文件不同),跨谱面不能共用缓存项
-                let r = resolve_slot_sample(
-                    &mut cache,
-                    p.skin.as_deref(),
-                    p.path.as_str(),
-                    &slot,
-                    layered,
-                    beatmap_store.as_deref(),
-                    &resolved_skin,
-                );
-                self.sample_cache = cache;
-                r
-            };
-            if let Some(bytes) = bytes {
-                if let Ok(data) = kira::sound::static_sound::StaticSoundData::from_cursor(
-                    std::io::Cursor::new(bytes),
-                ) {
-                    hs_sounds.insert((slot, layered), data);
-                }
-            }
-        }
-        log::info!(
-            "打击音效: {} 事件 / {} 循环音 / {} 采样",
-            hs_events.len(),
-            loop_events.len(),
-            hs_sounds.len()
-        );
+        let PreparedLoad {
+            p,
+            source,
+            game_data,
+            mut resolved_skin,
+            audio_path,
+            track_duration_ms,
+            effective_start,
+            hs_events,
+            loop_events,
+            hs_slots,
+            hs_sounds,
+            render_cpu,
+        } = prepared;
 
-        // ---- 渲染会话先就绪,然后一切同时起播 ----
-        // storyboard 解析/图集/GPU 构建可达数秒("execute" 一类巨型 SB),
-        // 全部完成之前**不起播音频** —— 音乐 + 打击音效 + 画面同帧开始,
-        // 不会出现"BGM 先响、音效迟半拍"。构建失败降级纯音频继续播。
-        if self.newer_load_waiting() {
-            log::info!("[load] 音效解码期间又切歌,放弃本次 GPU 构建");
-            return;
-        }
-        game::apply_skin_combo_colours(&mut game_data, &resolved_skin, p.force_colours);
+        let pause_after = self.user_paused;
         self.clear_old_render();
-        self.game = Some(Arc::new(game_data));
-        self.skin = Some(resolved_skin);
-        self.source = Some(source);
-        self.beatmap_hitsounds = p.beatmap_hitsounds;
-        self.sb_enabled = p.storyboard;
-        self.video_enabled = p.video;
-        // mods:HD/FL 并入视觉开关;速率 mod 与用户倍速相乘得到会话速度;
-        // NC 不做音调补偿(升调即 nightcore 听感)
-        self.track_hd = p.mods & MOD_HD != 0;
-        self.hd_on = p.hidden || self.track_hd;
-        self.track_fl = p.mods & MOD_FL != 0;
-        self.fl_on = p.flashlight || self.track_fl;
-        self.track_rate = mods_rate(p.mods);
-        self.pitch_preserve = p.mods & MOD_NC == 0;
-        self.start_from_preview = p.start_from_preview;
-        // 总时长需在起播点计算之前算好:预览点起播(`WorkingBeatmap.PrepareTrackForPreview`)
-        // 在 PreviewTime 缺省或超长时回落到 0.4 * track_duration_ms。
-        self.track_duration_ms = match &self.audio_path {
-            Some(path) => {
-                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                // 按路径+大小缓存:同一文件重复播放/切回不再起 ffprobe
-                let dur = self
-                    .dur_cache
-                    .get(&(path.clone(), len))
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let d = audio_duration_ms(path, self.ffprobe_bin.as_deref());
-                        self.dur_cache.insert((path.clone(), len), d);
-                        d
-                    });
-                let limit = self.limit() as f64;
-                dur.filter(|d| *d > limit && *d < 36_000_000.0)
-                    .map(|d| d as f32)
-                    .unwrap_or(limit as f32)
-            }
-            None => self.limit(),
-        };
-        let effective_start = if p.start > 0.0 || !p.start_from_preview {
-            p.start
-        } else {
-            self.game
-                .as_ref()
-                .map(|g| g.preview_start_ms(self.track_duration_ms as f64) as f32)
-                .unwrap_or(0.0)
-        };
+
         if self.render_desired() {
-            let game = self.game.clone().unwrap();
-            let mut skin = self.skin.take().unwrap();
-            let result = self.build_render_session(event_loop, &game, &mut skin, effective_start);
-            self.skin = Some(skin);
+            let result: Result<GpuFinalize, String> = (|| {
+                let cpu = match render_cpu {
+                    Some(c) => c,
+                    None => {
+                        self.ensure_window_for_load(event_loop)?;
+                        let (w, h) = self.desired_scene_size();
+                        let atlas_max = self.atlas_limit();
+                        let mut cancelled = || {
+                            self.cancel_gen.load(Ordering::Acquire) != my_gen
+                                || self.newer_load_waiting()
+                        };
+                        match prep_render_cpu(
+                            &game_data,
+                            &mut resolved_skin,
+                            &source,
+                            (w, h),
+                            self.sb_enabled,
+                            self.ffprobe_bin.as_deref(),
+                            atlas_max,
+                            &mut cancelled,
+                        )? {
+                            Some(c) => c,
+                            None => return Ok(GpuFinalize::Cancelled(self.surf.take())),
+                        }
+                    }
+                };
+                self.ensure_window_for_load(event_loop)?;
+                let target = self.current_render_target()?;
+                let existing_surf = self.surf.take();
+                let mut cancelled = || {
+                    self.cancel_gen.load(Ordering::Acquire) != my_gen
+                        || self.newer_load_waiting()
+                };
+                finalize_render_gpu(
+                    cpu,
+                    &game_data,
+                    &resolved_skin,
+                    target,
+                    self.desk,
+                    self.hud_visible,
+                    self.pp_display,
+                    self.hit_animations,
+                    self.kiai_flash,
+                    self.break_lighten,
+                    self.cursor_on,
+                    self.cursor_size,
+                    self.snaking_in,
+                    self.snaking_out,
+                    self.cursor_trail,
+                    self.cursor_ripples,
+                    self.gameplay_hidden,
+                    self.bg_opacity,
+                    self.video_enabled,
+                    self.hd_on_for(p.hidden, p.mods),
+                    self.fl_on_for(p.flashlight, p.mods),
+                    self.ffmpeg_bin.as_deref(),
+                    self.upscale,
+                    effective_start,
+                    existing_surf,
+                    &mut cancelled,
+                )
+            })();
+
             match result {
-                Ok(session) => {
+                Ok(GpuFinalize::Ready(session)) => {
+                    if is_stale(self) {
+                        log::info!("[load] GPU 就绪瞬间被新切歌取代,保留表面并放弃起播");
+                        self.surf = Some(session.surf);
+                        return;
+                    }
                     self.adopt_render_session(session);
-                    // BG 载入期超分:主渲染设备上放大 + 图集热换(无第二
-                    // 设备;与运行期切换滤镜同一条路径)
                     if self.upscale != osu_replay_render::UpscaleMode::Off {
                         self.hot_swap_bg_upscale(self.upscale);
                     }
                 }
+                Ok(GpuFinalize::Cancelled(returned_surf)) => {
+                    self.surf = returned_surf;
+                    log::info!("[load] GPU 收尾期间被新切歌打断");
+                    return;
+                }
                 Err(e) => {
-                    if !e.is_empty() {
+                    if !e.is_empty() && !is_stale(self) {
                         self.out.send(&Event::Error { message: e });
                     }
                 }
             }
         }
 
+        if is_stale(self) {
+            log::info!("[load] 起播前检测到新切歌,中止旧曲接管");
+            return;
+        }
+
         // ---- 核心会话接管,同时起播 ----
-        self.looping = p.loop_playback;
+        self.game = Some(Arc::new(game_data));
+        self.skin = Some(resolved_skin);
+        self.source = Some(source);
+        self.audio_path = audio_path;
+        self.hs_slots = hs_slots;
+        self.beatmap_hitsounds = p.beatmap_hitsounds;
+        self.sb_enabled = p.storyboard;
+        self.video_enabled = p.video;
+        self.track_hd = p.mods & MOD_HD != 0;
+        self.hd_on = p.hidden || self.track_hd;
+        self.track_fl = p.mods & MOD_FL != 0;
+        self.fl_on = p.flashlight || self.track_fl;
+        self.track_rate = mods_rate(p.mods);
+        self.pitch_preserve = p.mods & MOD_NC == 0;
+        self.track_duration_ms = track_duration_ms;
         self.clock = Clock::new(effective_start, self.track_rate * p.speed.clamp(0.05, 16.0));
+        if pause_after {
+            self.clock.playing = false;
+        }
         self.ended_sent = false;
         self.audio_eof = false;
         self.stall_strikes = 0;
@@ -1872,7 +1911,11 @@ impl WallApp {
                     true
                 } else {
                     // 1× 直通 / Nightcore 升调:原文件直接播
-                    out.play(path, effective_start, eff, 1.0, fade_in)
+                    let ok = out.play(path, effective_start, eff, 1.0, fade_in);
+                    if pause_after && ok {
+                        out.pause(0.0);
+                    }
+                    ok
                 }
             }
             (Some(out), None) => {
@@ -1904,7 +1947,14 @@ impl WallApp {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
 
+    fn hd_on_for(&self, hidden: bool, mods: u32) -> bool {
+        hidden || (mods & MOD_HD != 0)
+    }
+
+    fn fl_on_for(&self, flashlight: bool, mods: u32) -> bool {
+        flashlight || (mods & MOD_FL != 0)
     }
 
     /// 曲终(BGM 流已终结)后的 seek 重建:按当前会话形态重启流式声 ——
@@ -2235,17 +2285,7 @@ impl WallApp {
         win::trim_working_set();
     }
 
-    /// 构建渲染会话(窗口 + storyboard + 图集 + GPU)。调用前需已清掉旧
-    /// GPU 会话(clear_old_render)。纯音频模式下不应调用。
-    /// `start_ms` = 起播时刻(新载入 = Load.start;会话重建 = 当前播放
-    /// 头),视频管道预热按它定位。
-    fn build_render_session(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        game: &game::GameData,
-        skin: &mut skin::ResolvedSkin,
-        start_ms: f32,
-    ) -> Result<RenderSession, String> {
+    fn ensure_window_for_load(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let need_window = if self.kde_output && !self.window_is_debug() {
             self.host.is_none()
@@ -2279,30 +2319,43 @@ impl WallApp {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn current_render_target(&self) -> Result<Target, String> {
         #[cfg(target_os = "linux")]
-        let target = if self.kde_output && !self.window_is_debug() {
-            Target::Shm
-        } else {
-            let (raw_display, raw_window) = self.raw_handles()?;
-            Target::Window { raw_display, raw_window }
-        };
+        if self.kde_output && !self.window_is_debug() {
+            return Ok(Target::Shm);
+        }
+        let (raw_display, raw_window) = self.raw_handles()?;
         #[cfg(not(target_os = "linux"))]
-        let target = {
-            let (raw_display, raw_window) = self.raw_handles()?;
-            if self.wants_duplicate_sink() {
-                let monitors = self
-                    .host
-                    .map(|h| win::monitor_rects_in_parent(h.parent))
-                    .unwrap_or_default();
-                Target::Duplicate {
-                    raw_display,
-                    raw_window,
-                    monitors,
-                }
-            } else {
-                Target::Window { raw_display, raw_window }
-            }
-        };
+        if self.wants_duplicate_sink() {
+            let monitors = self
+                .host
+                .map(|h| win::monitor_rects_in_parent(h.parent))
+                .unwrap_or_default();
+            return Ok(Target::Duplicate {
+                raw_display,
+                raw_window,
+                monitors,
+            });
+        }
+        Ok(Target::Window { raw_display, raw_window })
+    }
+
+    /// 构建渲染会话(窗口 + storyboard + 图集 + GPU)。调用前需已清掉旧
+    /// GPU 会话(clear_old_render)。纯音频模式下不应调用。
+    /// `start_ms` = 起播时刻(新载入 = Load.start;会话重建 = 当前播放
+    /// 头),视频管道预热按它定位。
+    fn build_render_session(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        game: &game::GameData,
+        skin: &mut skin::ResolvedSkin,
+        start_ms: f32,
+    ) -> Result<RenderSession, String> {
+        self.ensure_window_for_load(event_loop)?;
+        let target = self.current_render_target()?;
         let atlas_max = self.atlas_limit();
         let existing_surf = self.surf.take();
         let Some(source) = self.source.as_ref() else {
@@ -2671,6 +2724,8 @@ impl WallApp {
 
     /// 丢弃窗口与 GPU 会话,回到桌面空闲态。
     fn destroy_state(&mut self) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        self.cancel_gen.fetch_add(1, Ordering::SeqCst);
         self.sb_layer = None;
         if let Some(mut surf) = self.surf.take() {
             surf.detach_surface();
@@ -3047,10 +3102,9 @@ impl WallApp {
         let slots = self.hs_slots.clone();
         let mut fresh = HashMap::new();
         {
-            let mut cache = std::mem::take(&mut self.sample_cache);
             for (slot, layered) in &slots {
-                if let Some(bytes) = resolve_slot_sample(
-                    &mut cache,
+                if let Some(bytes) = resolve_slot_sample_shared(
+                    &self.sample_cache,
                     load.skin.as_deref(),
                     load.path.as_str(),
                     slot,
@@ -3065,7 +3119,6 @@ impl WallApp {
                     }
                 }
             }
-            self.sample_cache = cache;
         }
         log::info!(
             "谱面音效热切换: {} 采样(谱面层{})",
@@ -3437,6 +3490,17 @@ fn resolve_slot_sample(
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
+    let resolved = resolve_slot_sample_uncached(slot, layered, beatmap, skin);
+    cache.insert(key, resolved.clone());
+    resolved
+}
+
+fn resolve_slot_sample_uncached(
+    slot: &osu_replay_render::hitsound::SampleSlot,
+    layered: bool,
+    beatmap: Option<&dyn osu_replay_render::hitsound::BeatmapSampleStore>,
+    skin: &skin::ResolvedSkin,
+) -> Option<Vec<u8>> {
     let (bank, name, custom, filename) = match slot {
         osu_replay_render::hitsound::SampleSlot::File { filename } => {
             ("normal", "hitnormal", 1, Some(filename.as_str()))
@@ -3445,11 +3509,55 @@ fn resolve_slot_sample(
             (*bank, *name, *custom, None)
         }
     };
-    let resolved = osu_replay_render::hitsound::resolve_sample_parts(
+    osu_replay_render::hitsound::resolve_sample_parts(
         bank, name, custom, filename, layered, beatmap, skin,
+    )
+}
+
+/// [`resolve_slot_sample`] 的共享锁版本:解包/解码期间释放互斥锁,
+/// 不阻塞热切换或下一首的取消读取。
+fn resolve_slot_sample_shared(
+    cache: &Arc<Mutex<HashMap<(String, String), Option<Vec<u8>>>>>,
+    skin_path: Option<&str>,
+    map_path: &str,
+    slot: &osu_replay_render::hitsound::SampleSlot,
+    layered: bool,
+    beatmap: Option<&dyn osu_replay_render::hitsound::BeatmapSampleStore>,
+    skin: &skin::ResolvedSkin,
+) -> Option<Vec<u8>> {
+    let key = (
+        format!("{}/{map_path}#bm{}", skin_path.unwrap_or_default(), beatmap.is_some() as u8),
+        slot_cache_key(slot, layered),
     );
-    cache.insert(key, resolved.clone());
+    if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+        return hit;
+    }
+    let resolved = resolve_slot_sample_uncached(slot, layered, beatmap, skin);
+    let mut guard = cache.lock().unwrap();
+    guard.entry(key).or_insert_with(|| resolved.clone());
     resolved
+}
+
+/// 合并积压队列中的连续切歌命令:无论中间是否夹杂 setter 命令,
+/// 所有早于最后一条 `Command::Load` 的旧 `Command::Load` 全部丢弃。
+fn coalesce_commands(batch: Vec<Command>) -> Vec<Command> {
+    if batch.is_empty() {
+        return batch;
+    }
+    let last_load = batch.iter().rposition(|c| matches!(c, Command::Load { .. }));
+    let mut out = Vec::with_capacity(batch.len());
+    let mut skipped = 0u32;
+    for (idx, cmd) in batch.into_iter().enumerate() {
+        if matches!(cmd, Command::Load { .. }) && Some(idx) != last_load {
+            skipped += 1;
+            continue;
+        }
+        out.push(cmd);
+    }
+    if skipped > 0 {
+        log::info!("[load] 合并连续切歌,跳过中间 {skipped} 首");
+    }
+    out
 }
 
 /// 槽位缓存键:bank/name/customIndex 或显式文件名,再加上 `layered`
@@ -3464,10 +3572,16 @@ fn slot_cache_key(slot: &osu_replay_render::hitsound::SampleSlot, layered: bool)
 }
 
 /// BGM 真实时长(ms):ffprobe format=duration(隐藏窗口;mp3 无 Xing 头时
-/// symphonia 的帧数不可靠,ffprobe 对 mp3/ogg/flac/wav 都稳)。缺失时
-/// 返回 None,调用方回退谱面物件时长。`ffprobe` = 手动指定路径(None =
-/// PATH 查找)。
-fn audio_duration_ms(path: &std::path::Path, ffprobe: Option<&std::path::Path>) -> Option<f64> {
+/// symphonia 的帧数不可靠,ffprobe 对 mp3/ogg/flac/wav 都稳)。支持每 10ms
+/// 轮询 `cancelled()`,切歌时立刻 `kill` 子进程。
+fn audio_duration_ms_cancellable(
+    path: &std::path::Path,
+    ffprobe: Option<&std::path::Path>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<f64> {
+    if cancelled() {
+        return None;
+    }
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     #[cfg(windows)]
@@ -3475,20 +3589,563 @@ fn audio_duration_ms(path: &std::path::Path, ffprobe: Option<&std::path::Path>) 
     let bin = ffprobe.unwrap_or_else(|| std::path::Path::new("ffprobe"));
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
-        .arg(path);
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take();
+    loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut text = String::new();
+                if let Some(ref mut out) = stdout {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut text);
+                }
+                return text.trim().parse::<f64>().ok().map(|d| d * 1000.0);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.trim().parse::<f64>().ok().map(|d| d * 1000.0)
 }
 
-/// 构建渲染会话的全部重活:背景解码、storyboard 解析(巨型 SB 可达
-/// 数秒)、图集/字体构建、场景、GPU 资源(含 SurfaceRenderer)。同步执行
-/// —— 调用方保证在音频起播**之前**完成,音乐 + 音效 + 画面同时开始。
+#[allow(clippy::too_many_arguments)]
+fn run_load_worker(
+    p: LoadParams,
+    pp_display: bool,
+    ffprobe_bin: Option<PathBuf>,
+    render_cfg: Option<(u32, u32, u32)>,
+    _monitor_sizes: Vec<(u32, u32)>,
+    library: Arc<Mutex<Library>>,
+    sample_cache: Arc<Mutex<HashMap<(String, String), Option<Vec<u8>>>>>,
+    dur_cache: Arc<Mutex<HashMap<(PathBuf, u64), Option<f64>>>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<PreparedLoad>, String> {
+    if cancelled() {
+        return Ok(None);
+    }
+
+    // ---- 谱面来源:虚拟文件表(lazer 零拷贝,直读 blob)或普通路径 ----
+    let source = if let Some(manifest) = p.manifest.clone() {
+        let files = VirtualFiles::new(&manifest);
+        let map_path = PathBuf::from(&p.path);
+        match std::fs::read_to_string(&map_path) {
+            Ok(text) => MapSource::Virtual { text, files },
+            Err(e) => return Err(format!("读取谱面失败 {}: {e}", map_path.display())),
+        }
+    } else {
+        let loaded: anyhow::Result<LoadedWall> =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Library::load_shared(&library, &p.path, p.diff.as_deref())
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("加载谱面时发生内部错误")));
+        match loaded {
+            Ok(l) => MapSource::Path { map_path: l.map_path },
+            Err(e) => return Err(format!("{e:#}")),
+        }
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+
+    log::info!("[load] 解析谱面: {}", basename_of(&p.path));
+    let mut game_data = match &source {
+        MapSource::Path { map_path } => {
+            game::load_autoplay(&map_path.to_string_lossy(), p.mods, p.hidden, pp_display)
+        }
+        MapSource::Virtual { text, .. } => {
+            game::load_autoplay_content(text, p.mods, p.hidden, pp_display)
+        }
+    }
+    .map_err(|e| format!("解析谱面失败: {e}"))?;
+    if cancelled() {
+        return Ok(None);
+    }
+    log::info!("[load] 音频/背景/storyboard 解析");
+
+    let resolve = |name: &str| -> Option<PathBuf> {
+        match &source {
+            MapSource::Path { map_path } => {
+                let cand = map_path
+                    .parent()
+                    .map(|d| d.join(name))
+                    .unwrap_or_else(|| PathBuf::from(name));
+                cand.is_file().then_some(cand)
+            }
+            MapSource::Virtual { files, .. } => files.resolve(name),
+        }
+    };
+
+    let audio_path = game_data
+        .map_audio
+        .as_ref()
+        .and_then(|name| resolve(name))
+        .filter(|cand| {
+            if cand.is_file() {
+                true
+            } else {
+                log::warn!("音频文件缺失: {}", cand.display());
+                false
+            }
+        });
+
+    let mut resolved_skin = skin::load_skin(p.skin.as_deref().map(Path::new))
+        .map_err(|e| format!("加载皮肤失败: {e}"))?;
+    if cancelled() {
+        return Ok(None);
+    }
+
+    let hs_events = osu_replay_render::hitsound::collect_events(&game_data, &game_data.sample_data);
+    let loop_events =
+        osu_replay_render::hitsound::collect_loop_events(&game_data, &game_data.sample_data);
+    let beatmap_store: Option<Box<dyn osu_replay_render::hitsound::BeatmapSampleStore>> =
+        if p.beatmap_hitsounds {
+            match &source {
+                MapSource::Path { map_path } => map_path.parent().map(|dir| {
+                    Box::new(osu_replay_render::hitsound::DirectorySampleStore::new(dir))
+                        as Box<dyn osu_replay_render::hitsound::BeatmapSampleStore>
+                }),
+                MapSource::Virtual { files, .. } => {
+                    Some(Box::new(VirtualSampleStore { files: files.clone() }))
+                }
+            }
+        } else {
+            None
+        };
+    let mut slots: Vec<(osu_replay_render::hitsound::SampleSlot, bool)> = hs_events
+        .iter()
+        .map(|e| (e.slot(), e.layered))
+        .chain(loop_events.iter().map(|e| (e.slot(), e.layered)))
+        .collect();
+    slots.sort_by_key(|(s, layered)| format!("{s:?}{layered}"));
+    slots.dedup();
+    let hs_slots = slots.clone();
+    {
+        let mut cache = sample_cache.lock().unwrap();
+        if cache.len() > 192 {
+            let marker = p.path.as_str();
+            cache.retain(|(k, _), _| k.contains(marker));
+        }
+    }
+    let mut hs_sounds = HashMap::new();
+    for (slot, layered) in slots {
+        if cancelled() {
+            return Ok(None);
+        }
+        let bytes = resolve_slot_sample_shared(
+            &sample_cache,
+            p.skin.as_deref(),
+            p.path.as_str(),
+            &slot,
+            layered,
+            beatmap_store.as_deref(),
+            &resolved_skin,
+        );
+        if cancelled() {
+            return Ok(None);
+        }
+        if let Some(bytes) = bytes {
+            if let Ok(data) =
+                kira::sound::static_sound::StaticSoundData::from_cursor(std::io::Cursor::new(bytes))
+            {
+                hs_sounds.insert((slot, layered), data);
+            }
+        }
+    }
+    log::info!(
+        "打击音效: {} 事件 / {} 循环音 / {} 采样",
+        hs_events.len(),
+        loop_events.len(),
+        hs_sounds.len()
+    );
+
+    if cancelled() {
+        return Ok(None);
+    }
+
+    let limit = game_data
+        .snapshots
+        .last()
+        .map(|s| s.time as f32 + 1000.0)
+        .unwrap_or(f32::MAX);
+    let track_duration_ms = match &audio_path {
+        Some(path) => {
+            let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let cached = dur_cache.lock().unwrap().get(&(path.clone(), len)).copied();
+            let dur = match cached {
+                Some(d) => d,
+                None => {
+                    let d = audio_duration_ms_cancellable(path, ffprobe_bin.as_deref(), cancelled);
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    dur_cache.lock().unwrap().insert((path.clone(), len), d);
+                    d
+                }
+            };
+            let lim64 = limit as f64;
+            dur.filter(|d| *d > lim64 && *d < 36_000_000.0)
+                .map(|d| d as f32)
+                .unwrap_or(limit)
+        }
+        None => limit,
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+
+    let effective_start = if p.start > 0.0 || !p.start_from_preview {
+        p.start
+    } else {
+        game_data.preview_start_ms(track_duration_ms as f64) as f32
+    };
+
+    game::apply_skin_combo_colours(&mut game_data, &resolved_skin, p.force_colours);
+
+    let render_cpu = if let Some((w, h, atlas_max)) = render_cfg {
+        match prep_render_cpu(
+            &game_data,
+            &mut resolved_skin,
+            &source,
+            (w, h),
+            p.storyboard,
+            ffprobe_bin.as_deref(),
+            atlas_max,
+            cancelled,
+        )? {
+            Some(c) => Some(c),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    if cancelled() {
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedLoad {
+        p,
+        source,
+        game_data,
+        resolved_skin,
+        audio_path,
+        track_duration_ms,
+        effective_start,
+        hs_events,
+        loop_events,
+        hs_slots,
+        hs_sounds,
+        render_cpu,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prep_render_cpu(
+    game: &game::GameData,
+    skin: &mut skin::ResolvedSkin,
+    source: &MapSource,
+    scene_wh: (u32, u32),
+    storyboard: bool,
+    ffprobe_bin: Option<&std::path::Path>,
+    atlas_max_dim: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<RenderCpuPrep>, String> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let resolve = |name: &str| -> Option<PathBuf> {
+        match source {
+            MapSource::Path { map_path } => {
+                let cand = map_path
+                    .parent()
+                    .map(|d| d.join(name))
+                    .unwrap_or_else(|| PathBuf::from(name));
+                cand.is_file().then_some(cand)
+            }
+            MapSource::Virtual { files, .. } => files.resolve(name),
+        }
+    };
+    let (w, h) = scene_wh;
+
+    let mut sb_parsed = if !storyboard {
+        log::info!("[load] storyboard: 关闭(跳过解析)");
+        None
+    } else {
+        match source {
+            MapSource::Path { map_path } => {
+                storyboard::parse_beatmap_bins(map_path, game.map_background.as_deref(), ffprobe_bin)
+            }
+            MapSource::Virtual { text, files } => {
+                let osb_text = files.osb_text();
+                let lookup = files.clone();
+                let assets = SbAssets::resolver(Box::new(move |logical: &str| {
+                    lookup.resolve(logical).and_then(|blob| std::fs::read(blob).ok())
+                }));
+                storyboard::parse_beatmap_sourced(
+                    text,
+                    osb_text.as_deref(),
+                    game.map_background.as_deref(),
+                    &|name| files.resolve(name),
+                    ffprobe_bin,
+                    assets,
+                )
+            }
+        }
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    if storyboard {
+        log::info!(
+            "[load] storyboard: {}",
+            match (&sb_parsed, source) {
+                (Some(_), MapSource::Virtual { files, .. }) if files.osb_text().is_some() => {
+                    "active(含共享 .osb,零拷贝)"
+                }
+                (Some(_), _) => "active",
+                (None, _) => "none",
+            }
+        );
+    }
+
+    let bg_replaced = sb_parsed.as_ref().is_some_and(|p| p.replaces_background());
+    let bg_image = if bg_replaced {
+        log::info!("[load] 背景: 故事板接管,跳过加载");
+        None
+    } else {
+        game.map_background
+            .as_ref()
+            .and_then(|name| resolve(name))
+            .and_then(|cand| match osu_replay_render::decode_image_file(&cand) {
+                Ok(img) => Some(img),
+                Err(e) => {
+                    log::warn!("背景解码失败 {}: {e}", cand.display());
+                    None
+                }
+            })
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    let has_bg = bg_image.is_some();
+
+    let mut sb_samples: Vec<(f32, f32, kira::sound::static_sound::StaticSoundData)> = Vec::new();
+    if let Some(p) = sb_parsed.as_ref() {
+        for smp in p.samples.iter() {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Some(path) = resolve(&smp.path) else { continue };
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if let Ok(data) =
+                kira::sound::static_sound::StaticSoundData::from_cursor(std::io::Cursor::new(bytes))
+            {
+                sb_samples.push((smp.time, smp.volume, data));
+            }
+        }
+        if sb_samples.len() > 1 {
+            sb_samples.sort_by_key(|(t, _, _)| *t as i64);
+        }
+        if !sb_samples.is_empty() {
+            log::info!("[load] SB 采样: {} 条", sb_samples.len());
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    if let Some(parsed) = sb_parsed.as_mut() {
+        if parsed.use_skin_sprites() {
+            if let Some(files) = skin.legacy().map(|s| s.image_files().clone()) {
+                parsed.set_skin_files(files);
+            }
+        }
+    }
+
+    let sb_slot = (w.max(1) & !1, h.max(1) & !1);
+    let slots = sb_parsed
+        .as_ref()
+        .map(|p| StoryboardSlots { width: sb_slot.0, height: sb_slot.1, foreground: p.has_foreground() });
+    let (atlas, fonts) = build_atlas(
+        bg_image,
+        Some(w as f32 / h.max(1) as f32),
+        None,
+        skin,
+        atlas_max_dim,
+        slots,
+    );
+    if cancelled() {
+        return Ok(None);
+    }
+    log::info!(
+        "图集: {}x{}({} MB,上限 {})",
+        atlas.width,
+        atlas.height,
+        atlas.width as u64 * atlas.height as u64 * 4 / 1024 / 1024,
+        atlas_max_dim
+    );
+
+    Ok(Some(RenderCpuPrep {
+        sb_parsed,
+        sb_samples,
+        atlas,
+        fonts,
+        has_bg,
+        scene_wh: (w, h),
+        sb_slot,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_render_gpu(
+    cpu: RenderCpuPrep,
+    game: &game::GameData,
+    skin: &skin::ResolvedSkin,
+    target: Target,
+    desk: (u32, u32),
+    hud: bool,
+    pp: bool,
+    hit_animations: bool,
+    kiai_flash: bool,
+    break_lighten: bool,
+    cursor_on: bool,
+    cursor_size: f32,
+    snaking_in: bool,
+    snaking_out: bool,
+    cursor_trail: bool,
+    cursor_ripples: bool,
+    gameplay_hidden: bool,
+    bg_opacity: f32,
+    video: bool,
+    hd_on: bool,
+    fl_on: bool,
+    ffmpeg_bin: Option<&std::path::Path>,
+    upscale: osu_replay_render::UpscaleMode,
+    start_ms: f32,
+    existing_surf: Option<Sink>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<GpuFinalize, String> {
+    if cancelled() {
+        return Ok(GpuFinalize::Cancelled(existing_surf));
+    }
+    let RenderCpuPrep {
+        sb_parsed,
+        sb_samples,
+        mut atlas,
+        fonts,
+        has_bg,
+        scene_wh: (w, h),
+        sb_slot,
+    } = cpu;
+
+    let want_dup = matches!(target, Target::Duplicate { .. });
+    let surf = match existing_surf {
+        Some(mut surf) if surf.scene_size() == (w, h) && surf.is_duplicate() == want_dup => {
+            log::info!("[load] 复用渲染设备,只换图集");
+            if let Target::Duplicate { monitors, .. } = target {
+                surf.set_viewports(monitors);
+            }
+            surf.set_atlas(&atlas);
+            surf.resize(desk.0, desk.1);
+            surf
+        }
+        old => {
+            if let Some(mut s) = old {
+                s.detach_surface();
+                drop(s);
+            }
+            Sink::new(target, w, h, &atlas)?
+        }
+    };
+    atlas.release_cpu_copy();
+    if cancelled() {
+        return Ok(GpuFinalize::Cancelled(Some(surf)));
+    }
+
+    let sb_layer = match sb_parsed {
+        Some(p) => {
+            let mut l = p.into_layer(surf.device(), surf.queue(), sb_slot.0, sb_slot.1);
+            l.arm_triggers(&storyboard::gameplay_trigger_events(game));
+            l.set_video_bins(ffmpeg_bin);
+            l.set_video_enabled(video);
+            if l.prewarm_video_cancellable(
+                start_ms as f64,
+                Instant::now() + Duration::from_secs(2),
+                &mut *cancelled,
+            ) {
+                return Ok(GpuFinalize::Cancelled(Some(surf)));
+            }
+            l.set_video_upscale(upscale, sb_slot);
+            l.set_dim(bg_opacity.clamp(0.0, 1.0));
+            let t0 = Instant::now();
+            let n = l.prefetch_textures_cancellable(
+                Some(t0 + Duration::from_secs(2)),
+                &mut *cancelled,
+            );
+            if cancelled() {
+                return Ok(GpuFinalize::Cancelled(Some(surf)));
+            }
+            if n > 0 {
+                log::info!("[load] SB 贴图预取 {n} 张({:.2}s)", t0.elapsed().as_secs_f32());
+            }
+            Some(l)
+        }
+        None => None,
+    };
+    let sb_active = sb_layer.is_some();
+
+    let mut scene = SceneState::new(game, w, h);
+    scene.hud.visible = hud;
+    scene.hud.pp_display = pp;
+    scene.hit_animations = hit_animations;
+    scene.kiai_flash = kiai_flash;
+    scene.break_lighten = break_lighten;
+    scene.show_cursor = cursor_on;
+    scene.cursor_size = cursor_size.clamp(0.1, 2.0);
+    scene.snaking_in = snaking_in;
+    scene.snaking_out = snaking_out;
+    scene.show_cursor_trail = cursor_trail;
+    scene.show_cursor_ripples = cursor_ripples;
+    scene.hud.ur_bar = false;
+    scene.hud.offset_heatmap = false;
+    scene.gameplay_hidden = gameplay_hidden;
+    scene.hidden = hd_on;
+    scene.flashlight = fl_on;
+    let _ = &skin;
+    scene.bg_opacity = if has_bg { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
+    scene.storyboard = if sb_active { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
+    scene.storyboard_fg = sb_layer.as_ref().is_some_and(|l| l.has_foreground());
+    scene.sb_replaces_bg = sb_layer.as_ref().is_some_and(|l| l.replaces_background());
+    scene.has_bg = has_bg;
+
+    Ok(GpuFinalize::Ready(RenderSession {
+        surf,
+        sb_layer,
+        sb_samples,
+        atlas,
+        fonts,
+        scene,
+        scene_size: (w, h),
+    }))
+}
+
+/// 构建渲染会话的全部重活(同步路径,供遮挡恢复等热重建复用)。
+#[allow(clippy::too_many_arguments)]
 fn prep_render_session(
     game: &game::GameData,
     skin: &mut skin::ResolvedSkin,
@@ -3519,21 +4176,7 @@ fn prep_render_session(
     existing_surf: Option<Sink>,
     atlas_max_dim: u32,
 ) -> Result<RenderSession, String> {
-    // 相对名解析(背景/storyboard 素材;来自保留的谱面来源)
-    let resolve = |name: &str| -> Option<PathBuf> {
-        match source {
-            MapSource::Path { map_path } => {
-                let cand = map_path
-                    .parent()
-                    .map(|d| d.join(name))
-                    .unwrap_or_else(|| PathBuf::from(name));
-                cand.is_file().then_some(cand)
-            }
-            MapSource::Virtual { files, .. } => files.resolve(name),
-        }
-    };
-
-    let (w, h) = match &target {
+    let scene_wh = match &target {
         Target::Duplicate { monitors, .. } => monitors
             .iter()
             .map(|&(_, _, mw, mh)| scene_size(mw, mh))
@@ -3541,218 +4184,49 @@ fn prep_render_session(
             .unwrap_or_else(|| scene_size(desk.0, desk.1)),
         _ => scene_size(desk.0, desk.1),
     };
-
-    // storyboard(虚拟流:文本 + 字节回调,零拷贝)。开关关闭时完全跳过
-    // 解析(巨型 SB 省数秒)与渲染 —— 无论谱面是否存在。
-    // 先解析故事板:背景接管(lazer ReplacesBackground)判定决定背景图
-    // 是否还要解码上传——被接管的谱面不加载背景(execute me 等)。
-    let mut sb_parsed = if !storyboard {
-        log::info!("[load] storyboard: 关闭(跳过解析)");
-        None
-    } else {
-        match source {
-            MapSource::Path { map_path } => {
-                storyboard::parse_beatmap_bins(map_path, game.map_background.as_deref(), ffprobe_bin)
-            }
-            MapSource::Virtual { text, files } => {
-                let osb_text = files.osb_text();
-                let lookup = files.clone();
-                let assets = SbAssets::resolver(Box::new(move |logical: &str| {
-                    lookup.resolve(logical).and_then(|blob| std::fs::read(blob).ok())
-                }));
-                storyboard::parse_beatmap_sourced(
-                    text,
-                    osb_text.as_deref(),
-                    game.map_background.as_deref(),
-                    &|name| files.resolve(name),
-                    ffprobe_bin,
-                    assets,
-                )
-            }
-        }
-    };
-    if storyboard {
-        log::info!(
-            "[load] storyboard: {}",
-            match (&sb_parsed, source) {
-                (Some(_), MapSource::Virtual { files, .. }) if files.osb_text().is_some() => {
-                    "active(含共享 .osb,零拷贝)"
-                }
-                (Some(_), _) => "active",
-                (None, _) => "none",
-            }
-        );
-    }
-
-    // 背景接管(lazer ReplacesBackground)= 不解码不上传背景图,由故事板
-    // 自己绘制那张背景(随故事板暗度衰减);未接管才解码上传。
-    let bg_replaced = sb_parsed.as_ref().is_some_and(|p| p.replaces_background());
-    let bg_image = if bg_replaced {
-        log::info!("[load] 背景: 故事板接管,跳过加载");
-        None
-    } else {
-        game.map_background
-            .as_ref()
-            .and_then(|name| resolve(name))
-            .and_then(|cand| match osu_replay_render::decode_image_file(&cand) {
-                Ok(img) => Some(img),
-                Err(e) => {
-                    log::warn!("背景解码失败 {}: {e}", cand.display());
-                    None
-                }
-            })
-    };
-    let has_bg = bg_image.is_some();
-    // BG 超分不在此时做:曾在此用临时第二设备放大,同进程反复建/销
-    // 设备与 dx12 生命周期交错会偶发致命 wgpu 错误(载入/切歌即崩)。
-    // 现在原图先进图集,会话建好后由调用方在**主渲染设备**上走
-    // hot_swap_bg_upscale 热换(与运行期切换滤镜同一条已验证路径)。
-
-    // storyboard 合成槽位:场景分辨率(超分后的视频以该分辨率进入合成;
-    // >1080p 片源也不再经 1080p 中转,槽位成本 +13MB@2K)
-    let sb_slot = (w.max(1) & !1, h.max(1) & !1);
-    let slots = sb_parsed
-        .as_ref()
-        .map(|p| StoryboardSlots { width: sb_slot.0, height: sb_slot.1, foreground: p.has_foreground() });
-    // 图集上限:探测适配器 2D 纹理上限(钳 16384,对齐上游 v0.13.1 修复)。
-    // 写死 8192 时大皮肤(@2x,如 Bring it on)塞不下会整包 ×0.9 降采样,
-    // note 贴图变小而滑条 body 是矢量不变,观感"note 小/滑条粗";
-    // 8192 上限的设备自动保留 build_atlas 内的降采样兜底。
-    let (mut atlas, fonts) = build_atlas(
-        bg_image,
-        Some(w as f32 / h.max(1) as f32),
-        None,
+    let cpu = prep_render_cpu(
+        game,
         skin,
+        source,
+        scene_wh,
+        storyboard,
+        ffprobe_bin,
         atlas_max_dim,
-        slots,
-    );
-    log::info!(
-        "图集: {}x{}({} MB,上限 {})",
-        atlas.width,
-        atlas.height,
-        atlas.width as u64 * atlas.height as u64 * 4 / 1024 / 1024,
-        atlas_max_dim
-    );
-
-    // 同一窗口、同一输出形态、同一场景尺寸时复用设备和 surface。只换图集。
-    // 场景尺寸或单屏/拷贝形态变化才整套重建;重建前先排空并释放旧 surface。
-    let want_dup = matches!(target, Target::Duplicate { .. });
-    let surf = match existing_surf {
-        Some(mut surf) if surf.scene_size() == (w, h) && surf.is_duplicate() == want_dup => {
-            log::info!("[load] 复用渲染设备,只换图集");
-            if let Target::Duplicate { monitors, .. } = target {
-                surf.set_viewports(monitors);
-            }
-            surf.set_atlas(&atlas);
-            surf.resize(desk.0, desk.1);
-            surf
-        }
-        old => {
-            if let Some(mut s) = old {
-                s.detach_surface();
-                drop(s);
-            }
-            Sink::new(target, w, h, &atlas)?
-        }
-    };
-    // 像素已上传 GPU,释放 CPU 侧图集副本(4096² = 64MB;壁纸端不用
-    // set_atlas 热换,区域矩形查询不受影响)
-    atlas.release_cpu_copy();
-
-    // SB 声音采样(tutorial 语音讲解):路径按谱面目录解析,解码失败静默
-    // 跳过;触发链路见 fire_hitsounds(音量 × 音效音量)。
-    let mut sb_samples: Vec<(f32, f32, kira::sound::static_sound::StaticSoundData)> = Vec::new();
-    if let Some(p) = sb_parsed.as_ref() {
-        for smp in p.samples.iter() {
-            let Some(path) = resolve(&smp.path) else { continue };
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            if let Ok(data) = kira::sound::static_sound::StaticSoundData::from_cursor(
-                std::io::Cursor::new(bytes),
-            ) {
-                sb_samples.push((smp.time, smp.volume, data));
-            }
-        }
-        if sb_samples.len() > 1 {
-            sb_samples.sort_by_key(|(t, _, _)| *t as i64);
-        }
-        if !sb_samples.is_empty() {
-            log::info!("[load] SB 采样: {} 条", sb_samples.len());
-        }
+        &|| false,
+    )?
+    .expect("uncancellable prep_render_cpu cannot be cancelled");
+    let mut never = || false;
+    match finalize_render_gpu(
+        cpu,
+        game,
+        skin,
+        target,
+        desk,
+        hud,
+        pp,
+        hit_animations,
+        kiai_flash,
+        break_lighten,
+        cursor_on,
+        cursor_size,
+        snaking_in,
+        snaking_out,
+        cursor_trail,
+        cursor_ripples,
+        gameplay_hidden,
+        bg_opacity,
+        video,
+        hd_on,
+        fl_on,
+        ffmpeg_bin,
+        upscale,
+        start_ms,
+        existing_surf,
+        &mut never,
+    )? {
+        GpuFinalize::Ready(session) => Ok(session),
+        GpuFinalize::Cancelled(_) => unreachable!("never-cancelled finalize cannot cancel"),
     }
-    if let Some(parsed) = sb_parsed.as_mut() {
-        if parsed.use_skin_sprites() {
-            if let Some(files) = skin.legacy().map(|s| s.image_files().clone()) {
-                parsed.set_skin_files(files);
-            }
-        }
-    }
-    let sb_layer = sb_parsed.map(|p| {
-        let mut l = p.into_layer(surf.device(), surf.queue(), sb_slot.0, sb_slot.1);
-        l.arm_triggers(&storyboard::gameplay_trigger_events(game));
-        // 视频层:外部 ffmpeg(rawvideo 管道)+ ffprobe,PATH 上没有则
-        // 静默跳过;视频直接喂 blob 路径,ffmpeg 按内容解封装。
-        // 手动指定的 bin 路径优先于 PATH。
-        l.set_video_bins(ffmpeg_bin);
-        l.set_video_enabled(video);
-        // 视频管道预热(须在 set_video_bins 之后):按起播时刻 spawn 并
-        // 有界等首帧。ffmpeg 冷启动(百 MB 静态 exe 首次执行的 Defender
-        // 扫描 + 冷页载入)出首帧可达数秒~数十秒 —— 程序重启后首播正
-        // 是全冷路径;放到加载期等(音频尚未起播,与"全部就绪再同帧
-        // 起播"的会话原则一致),起播时视频第一帧已就绪。超时则留给
-        // 播放期泵继续非阻塞等待(等待不裁开头)。
-        l.prewarm_video(start_ms as f64, std::time::Instant::now() + std::time::Duration::from_secs(2));
-        // 视频通道超分:原帧 → FSR/Anime4K 链 → 槽位分辨率纹理
-        l.set_video_upscale(upscale, sb_slot);
-        l.set_dim(bg_opacity.clamp(0.0, 1.0));
-        // 贴图预取(至多 2s,按起播时刻序):帧动画式 SB 单拍激活数百张
-        // 新贴图,惰性加载会让那一帧同步解码整批(首播卡一下、回看不
-        // 卡的根因);预取把解码挪到载入期,首播与回看一致。
-        let t0 = std::time::Instant::now();
-        let n = l.prefetch_textures(Some(t0 + std::time::Duration::from_secs(2)));
-        if n > 0 {
-            log::info!("[load] SB 贴图预取 {n} 张({:.2}s)", t0.elapsed().as_secs_f32());
-        }
-        l
-    });
-    let sb_active = sb_layer.is_some();
-
-    let mut scene = SceneState::new(game, w, h);
-    scene.hud.visible = hud;
-    scene.hud.pp_display = pp;
-    scene.hit_animations = hit_animations;
-    scene.kiai_flash = kiai_flash;
-    scene.break_lighten = break_lighten;
-    scene.show_cursor = cursor_on;
-    scene.cursor_size = cursor_size.clamp(0.1, 2.0);
-    scene.snaking_in = snaking_in;
-    scene.snaking_out = snaking_out;
-    scene.show_cursor_trail = cursor_trail;
-    scene.show_cursor_ripples = cursor_ripples;
-    // autoplay 完美命中:UR 条与偏移热图永远无信息量,壁纸恒关
-    //(上游默认 ur_bar 开,必须显式压掉)。
-    scene.hud.ur_bar = false;
-    scene.hud.offset_heatmap = false;
-    scene.gameplay_hidden = gameplay_hidden;
-    scene.hidden = hd_on;
-    scene.flashlight = fl_on;
-    // 皮肤:内置 Argon 仅保留 Argon Pro(刻意不保留普通 Argon),legacy 皮肤走用户皮肤目录
-    let _ = &skin;
-    scene.bg_opacity = if has_bg { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
-    // lazer 单一 DimLevel:背景与 storyboard(含视频)同一亮度(用户设置
-    // 实时生效)。无背景图时不衰减(SB 是唯一内容)。
-    scene.storyboard = if sb_active {
-        Some(bg_opacity.clamp(0.0, 1.0))
-    } else {
-        None
-    };
-    scene.storyboard_fg = sb_layer.as_ref().is_some_and(|l| l.has_foreground());
-    // lazer `Storyboard.ReplacesBackground`:仅当 SB 的 Background 层
-    // 重新声明了背景文件才隐藏背景;仅 Foreground 小效果的谱面
-    // (Crack Traxxxx 等)背景保持可见。
-    scene.sb_replaces_bg = sb_layer.as_ref().is_some_and(|l| l.replaces_background());
-    scene.has_bg = has_bg;
-
-    Ok(RenderSession { surf, sb_layer, sb_samples, atlas, fonts, scene, scene_size: (w, h) })
 }
 
 impl WallApp {
@@ -3774,7 +4248,7 @@ impl WallApp {
     /// stdin 命令分发。
     fn handle_command(&mut self, event_loop: &ActiveEventLoop, cmd: Command) {
         match cmd {
-            Command::Probe { path } => match self.library.probe(&path) {
+            Command::Probe { path } => match self.library.lock().unwrap().probe(&path) {
                 Ok(input) => {
                     self.out.send(&Event::DiffList { path, diffs: input.diffs.clone() })
                 }
@@ -3791,6 +4265,7 @@ impl WallApp {
                 self.apply_load(
                     event_loop,
                     LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
+                    false,
                 );
             }
             Command::Reload => {
@@ -3809,7 +4284,7 @@ impl WallApp {
                         p.start = 0.0;
                         p.start_from_preview = self.start_from_preview;
                     }
-                    self.apply_load(event_loop, p);
+                    self.apply_load(event_loop, p, true);
                     if was_paused {
                         self.user_paused = true;
                         self.clock.playing = false;
@@ -4233,6 +4708,8 @@ impl WallApp {
                 }
             }
             Command::Quit => {
+                self.load_seq = self.load_seq.wrapping_add(1);
+                self.cancel_gen.fetch_add(1, Ordering::SeqCst);
                 self.drop_stretch();
                 self.out.send(&Event::Exited);
                 event_loop.exit();
@@ -4273,6 +4750,9 @@ impl ApplicationHandler<UserEvent> for WallApp {
         match ev {
             UserEvent::Cmd(cmd) => self.handle_command(event_loop, cmd),
             UserEvent::CmdPending => self.flush_commands(event_loop),
+            UserEvent::LoadPrepared { seq, generation, outcome } => {
+                self.finish_load(event_loop, seq, generation, outcome);
+            }
             UserEvent::AudioBuilt { seq, out } => self.attach_audio(seq, out),
             UserEvent::AudioDevices(evs) => self.on_device_events(&evs),
         }
@@ -4556,5 +5036,54 @@ mod hits_cache_tests {
         assert_eq!(on2.len(), on.len());
         assert_eq!(off2.len(), off.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_duration_ms_cancellable_stops_immediately() {
+        let missing = std::path::Path::new("/nonexistent/audio.mp3");
+        assert_eq!(audio_duration_ms_cancellable(missing, None, &|| true), None);
+    }
+
+    #[test]
+    fn coalesce_commands_drops_earlier_loads_even_across_setters() {
+        let mk_load = |p: &str| Command::Load {
+            path: p.into(),
+            diff: None,
+            fail: false,
+            speed: 1.0,
+            start: 0.0,
+            start_from_preview: false,
+            loop_playback: false,
+            manifest: None,
+            skin: None,
+            force_colours: false,
+            hidden: false,
+            flashlight: false,
+            mods: 0,
+            storyboard: true,
+            video: true,
+            beatmap_hitsounds: true,
+            upscale: "off".into(),
+            monitor: None,
+            monitor_device: None,
+            upscale_quality: "m".into(),
+        };
+        let cmds = coalesce_commands(vec![
+            mk_load("a.osu"),
+            Command::SetFade { on: true },
+            mk_load("b.osu"),
+            Command::SetBgOpacity { v: 0.5 },
+            mk_load("c.osu"),
+            Command::SetHud { on: true },
+        ]);
+        let loads: Vec<String> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Load { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec!["c.osu"]);
+        assert_eq!(cmds.len(), 4);
     }
 }

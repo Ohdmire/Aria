@@ -6804,6 +6804,7 @@ impl App {
             })
             // 曲库/播放条显示原曲名还是 unicode 名(默认开)
             .child(self.toggle_row(crate::t!("settings.unicode"), s.display_unicode, "display_unicode", cx))
+            .child(self.toggle_row(crate::t!("settings.show_kiai_bar"), s.show_kiai_bar, "show_kiai_bar", cx))
             // 播放分组的题头:内容整体在画面上面,但保留分组标题
             .child(section(crate::t!("section.playback")))
             // 曲库源(从曲库读取哪一份数据)
@@ -6976,7 +6977,6 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))
             .child(self.toggle_row(crate::t!("settings.kiai_flash"), s.kiai_flash, "kiai_flash", cx))
-            .child(self.toggle_row(crate::t!("settings.show_kiai_bar"), s.show_kiai_bar, "show_kiai_bar", cx))
             .child(self.slider_row(crate::t!("settings.bg_opacity"), "bg_opacity", s.bg_opacity, format!("{:.0}%", s.bg_opacity * 100.0), cx))
             .child(self.toggle_row(crate::t!("settings.snaking_in"), s.snaking_in, "snaking_in", cx))
             .child(self.toggle_row(crate::t!("settings.snaking_out"), s.snaking_out, "snaking_out", cx))
