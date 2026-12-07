@@ -1623,10 +1623,19 @@ impl WallApp {
         self.last_load = Some(p.clone());
         self.looping = p.loop_playback;
         self.start_from_preview = p.start_from_preview;
-        // 淡出旧曲 BGM(只动 BGM,音效不参与;与下方异步载入并行,换曲过渡无硬切)
-        if self.fade_audio {
-            if let Some(out) = &mut self.audio {
+        // 切歌瞬间先停住旧曲时钟与循环/SB 音效,避免异步加载期间 BGM 渐出/停止后
+        // 旧谱面仍在墙钟下继续推进并触发打击音效或误判曲终。
+        self.clock.playing = false;
+        self.clock.wall_at = None;
+        self.audio_watch = (f64::NEG_INFINITY, None);
+        self.stop_loops();
+        self.stop_sb_samples();
+        // 淡出旧曲 BGM(关闭淡入淡出时立刻停止;与下方异步载入并行,换曲过渡无硬切)
+        if let Some(out) = &mut self.audio {
+            if self.fade_audio {
                 out.fade_out(800.0);
+            } else {
+                out.stop();
             }
         }
 
