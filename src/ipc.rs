@@ -254,6 +254,9 @@ pub enum Event {
         /// 本次加载携带的 mod 位(播放条 tag 显示)。
         #[serde(default)]
         mods: u32,
+        /// 合并后的 Kiai 时间段 `[start_ms, end_ms]` (播放条标记使用)。
+        #[serde(default)]
+        kiai_ranges: Vec<[f32; 2]>,
     },
     /// 心跳:每秒 + 每次状态变化后上报。
     #[serde(rename_all = "camelCase")]

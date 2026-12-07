@@ -405,6 +405,8 @@ struct PlayStatus {
     ended: bool,
     /// 子进程每次 Load 完成(loaded 事件)自增,用来判断新曲是否真的就绪。
     load_seq: u64,
+    /// 合并后的 Kiai 高潮时间段 `(start_secs, end_secs)` (由 `loaded` 事件上报)。
+    kiai_ranges: Vec<(f64, f64)>,
 }
 
 struct Editor {
@@ -1604,6 +1606,7 @@ impl App {
             if let Ok(mut st) = self.status.lock() {
                 self.load_seq_seen = st.load_seq;
                 st.t = start_secs;
+                st.kiai_ranges.clear();
             }
             self.current_title(set_id, Some(&chosen));
         }
@@ -2595,6 +2598,9 @@ impl App {
             "kiai_flash" => {
                 self.settings.kiai_flash = !self.settings.kiai_flash;
                 self.send(json!({"cmd": "set_kiai_flash", "on": self.settings.kiai_flash}));
+            }
+            "show_kiai_bar" => {
+                self.settings.show_kiai_bar = !self.settings.show_kiai_bar;
             }
             "force_skin_colours" => {
                 self.settings.force_skin_colours = !self.settings.force_skin_colours;
@@ -3746,8 +3752,22 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
                         }
                     }
                     Some("loaded") => {
+                        let kiai_ranges = v["kiaiRanges"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let pair = item.as_array()?;
+                                        let s = pair.first()?.as_f64()? / 1000.0;
+                                        let e = pair.get(1)?.as_f64()? / 1000.0;
+                                        (e > s).then_some((s, e))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         if let Ok(mut st) = status.lock() {
                             st.duration = v["durationMs"].as_f64().unwrap_or(0.0) / 1000.0;
+                            st.kiai_ranges = kiai_ranges;
                             st.load_seq = st.load_seq.wrapping_add(1);
                         }
                     }
@@ -6940,6 +6960,7 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))
             .child(self.toggle_row(crate::t!("settings.kiai_flash"), s.kiai_flash, "kiai_flash", cx))
+            .child(self.toggle_row(crate::t!("settings.show_kiai_bar"), s.show_kiai_bar, "show_kiai_bar", cx))
             .child(self.slider_row(crate::t!("settings.bg_opacity"), "bg_opacity", s.bg_opacity, format!("{:.0}%", s.bg_opacity * 100.0), cx))
             .child(self.toggle_row(crate::t!("settings.snaking_in"), s.snaking_in, "snaking_in", cx))
             .child(self.toggle_row(crate::t!("settings.snaking_out"), s.snaking_out, "snaking_out", cx))
@@ -7729,6 +7750,27 @@ impl App {
         } else {
             track = track.flex_1();
         }
+        let kiai_segments: Vec<(f32, f32)> = if seek && self.settings.show_kiai_bar {
+            if let Ok(st) = self.status.lock() {
+                if st.duration > 0.0 && !st.kiai_ranges.is_empty() {
+                    st.kiai_ranges
+                        .iter()
+                        .filter_map(|&(s_sec, e_sec)| {
+                            let l = (s_sec / st.duration).clamp(0.0, 1.0) as f32;
+                            let r = (e_sec / st.duration).clamp(0.0, 1.0) as f32;
+                            let w = r - l;
+                            (w > 0.001).then_some((l, w))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let track = track
             .child(
                 div()
@@ -7750,6 +7792,26 @@ impl App {
                     .rounded_full()
                     .bg(rgb(pal().accent)),
             )
+            .children(kiai_segments.into_iter().flat_map(move |(l, w)| {
+                [
+                    div()
+                        .absolute()
+                        .left(gpui::relative(l))
+                        .top(px(bar_top))
+                        .h(px(bar_h))
+                        .w(gpui::relative(w))
+                        .rounded_full()
+                        .bg(rgba(0xf59e0b48)),
+                    div()
+                        .absolute()
+                        .left(gpui::relative(l))
+                        .top(px(bar_top - 4.0))
+                        .h(px(2.5))
+                        .w(gpui::relative(w))
+                        .rounded_full()
+                        .bg(rgb(0xf59e0b)),
+                ]
+            }))
             .child(
                 div()
                     .absolute()

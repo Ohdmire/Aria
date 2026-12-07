@@ -1866,6 +1866,16 @@ impl WallApp {
             }
             (None, _) => false,
         };
+        let kiai_ranges: Vec<[f32; 2]> = self
+            .game
+            .as_ref()
+            .map(|g| {
+                g.kiai_ranges_until(duration as f64)
+                    .into_iter()
+                    .map(|(s, e)| [s as f32, e as f32])
+                    .collect()
+            })
+            .unwrap_or_default();
         self.out.send(&Event::Loaded {
             path: p.path.clone(),
             diff: None,
@@ -1873,6 +1883,7 @@ impl WallApp {
             widescreen: true,
             has_audio,
             mods: p.mods,
+            kiai_ranges,
         });
         if let Some(w) = &self.window {
             w.request_redraw();

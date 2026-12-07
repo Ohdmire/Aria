@@ -102,10 +102,13 @@ pub struct Settings {
     /// 圆圈 60ms 整体淡出替代弹出动画。默认关 = 完整动画。
     #[serde(default)]
     pub reduce_anim: bool,
-    /// Legacy Kiai 节拍闪烁(`LegacyKiaiFlashingDrawable`):故意默认关
-    /// (刻意实现,避免常驻桌面视觉干扰;需在设置中手动开启)。
+    /// Kiai 节拍闪烁(Legacy `LegacyKiaiFlashingDrawable` 与 Argon Pro `KiaiFlash`):
+    /// 故意默认关(避免常驻桌面视觉干扰;需在设置中手动开启)。
     #[serde(default)]
     pub kiai_flash: bool,
+    /// 在播放条进度条上显示 Kiai 高潮段落(默认开,可选择关闭)。
+    #[serde(default = "default_true")]
+    pub show_kiai_bar: bool,
     /// 休息段背景变亮(lazer "Lighten during breaks"):break 期间
     /// 背景图暗度亮起 0.3,进出以 800ms 淡变;前奏与曲末同算 break。
     /// 壁纸特设默认关 —— 刻意与上游/lazer 默认(开)不同,壁纸常驻
@@ -387,6 +390,7 @@ impl Default for Settings {
             pp: false,
             reduce_anim: false,
             kiai_flash: false,
+            show_kiai_bar: true,
             break_lighten: false,
             cursor: true,
             cursor_size: default_cursor_size(),
@@ -640,6 +644,8 @@ mod tests {
         .unwrap();
         assert!(!legacy.flashlight, "缺字段 FL 应回落默认关");
         assert!(!legacy.kiai_flash, "缺字段 kiai_flash 应回落默认关");
+        assert!(d.show_kiai_bar, "进度条 Kiai 段落标记默认开");
+        assert!(legacy.show_kiai_bar, "缺字段 show_kiai_bar 应回落默认开");
     }
 
     /// 全局快捷键默认关闭,且不预设任何组合(留给用户自行填写)。

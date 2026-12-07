@@ -188,6 +188,7 @@ settings.hits_volume = Hitsound volume
 settings.hitsound = Hitsounds
 settings.hotkeys_enable = Enable global shortcuts
 settings.kiai_flash = Kiai beat flash
+settings.show_kiai_bar = Show Kiai sections on seek bar
 settings.language = Language
 settings.lazer_dir = osu!lazer folder
 settings.log = Write a log
