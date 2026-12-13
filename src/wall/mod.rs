@@ -1772,6 +1772,7 @@ impl WallApp {
         let pause_after = self.user_paused;
         self.clear_old_render();
 
+        let mut ready_session: Option<RenderSession> = None;
         if self.render_desired() {
             let result: Result<GpuFinalize, String> = (|| {
                 let cpu = match render_cpu {
@@ -1843,10 +1844,7 @@ impl WallApp {
                         self.surf = Some(session.surf);
                         return;
                     }
-                    self.adopt_render_session(session);
-                    if self.upscale != osu_replay_render::UpscaleMode::Off {
-                        self.hot_swap_bg_upscale(self.upscale);
-                    }
+                    ready_session = Some(session);
                 }
                 Ok(GpuFinalize::Cancelled(returned_surf)) => {
                     self.surf = returned_surf;
@@ -1863,13 +1861,24 @@ impl WallApp {
 
         if is_stale(self) {
             log::info!("[load] 起播前检测到新切歌,中止旧曲接管");
+            if let Some(session) = ready_session {
+                self.surf = Some(session.surf);
+            }
             return;
         }
 
         // ---- 核心会话接管,同时起播 ----
+        // 必须先写入新曲 `game` / `skin` / `source`,再 adopt_render_session 与
+        // hot_swap_bg_upscale:否则超分热换会读取上一首的 `game`/`source` 把背景覆盖回旧曲。
         self.game = Some(Arc::new(game_data));
         self.skin = Some(resolved_skin);
         self.source = Some(source);
+        if let Some(session) = ready_session {
+            self.adopt_render_session(session);
+            if self.upscale != osu_replay_render::UpscaleMode::Off {
+                self.hot_swap_bg_upscale(self.upscale);
+            }
+        }
         self.audio_path = audio_path;
         self.hs_slots = hs_slots;
         self.beatmap_hitsounds = p.beatmap_hitsounds;
@@ -3332,6 +3341,13 @@ impl WallApp {
             scene.gameplay_hidden = self.gameplay_hidden;
             scene.hidden = self.hd_on;
             scene.flashlight = self.fl_on;
+            if let Some(prev) = self.scene.as_ref() {
+                scene.bg_opacity = prev.bg_opacity;
+                scene.has_bg = prev.has_bg;
+                scene.storyboard = prev.storyboard;
+                scene.storyboard_fg = prev.storyboard_fg;
+                scene.sb_replaces_bg = prev.sb_replaces_bg;
+            }
             self.scene = Some(scene);
         }
         let sample_cutoff = (restart_ms + self.audio_offset_ms) as f64;
