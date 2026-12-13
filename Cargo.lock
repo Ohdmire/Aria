@@ -4585,7 +4585,7 @@ dependencies = [
 [[package]]
 name = "osu-storyboard-render"
 version = "0.1.6"
-source = "git+https://github.com/Ohdmire/osu-storyboard-render.git?branch=upgrade-wgpu31#3e8fc0ebc9a92980d4c1602739e57d77a839d3bb"
+source = "git+https://github.com/Ohdmire/osu-storyboard-render.git#3e8fc0ebc9a92980d4c1602739e57d77a839d3bb"
 dependencies = [
  "anime4k-wgpu",
  "anyhow",
@@ -4609,7 +4609,7 @@ dependencies = [
 [[package]]
 name = "osu_replay_render"
 version = "0.15.11"
-source = "git+https://github.com/Ohdmire/osu-replay-render.git#588933e94db8e90ce51db2045103af57a7d56ac3"
+source = "git+https://github.com/Ohdmire/osu-replay-render.git#f9680a58b5613e9c4192fafd246cceb061d1b74d"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",
