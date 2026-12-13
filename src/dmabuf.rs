@@ -54,7 +54,7 @@ pub struct Exporter {
     first_frame: bool,
     /// 上一帧在途 GPU 提交(槽位下标 + SubmissionIndex):下一帧提交后再等
     /// 上一帧完成并发布,让 CPU 建帧与 GPU 渲染并行,消除每帧 PollType::Wait 气泡。
-    pending: Option<(usize, wgpu::SubmissionIndex)>,
+    pending: Option<(usize, Option<wgpu::SubmissionIndex>)>,
     socket: Option<PathBuf>,
 }
 
@@ -64,36 +64,60 @@ impl Exporter {
     pub fn new(renderer: &Renderer) -> Result<Exporter, String> {
         let (width, height) = (renderer.width, renderer.height);
         let device = renderer.device();
-        // as_hal 的返回值借用期不能带出回调,整段创建都在回调里做完。
-        let (slots, device_local) = unsafe {
-            device.as_hal::<wgpu::hal::api::Vulkan, _, Result<(Vec<Slot>, bool), String>>(|d| {
-                let hal_dev = d.ok_or("dmabuf 需要 wgpu 的 Vulkan 后端(WGPU_BACKEND=vulkan)")?;
-                let raw_device = hal_dev.raw_device();
-                let vk_device = raw_device.handle();
-                let mem_props = hal_dev
-                    .shared_instance()
-                    .raw_instance()
-                    .get_physical_device_memory_properties(hal_dev.raw_physical_device());
-                let get_memory_fd = load_get_memory_fd(vk_device)?;
-                let mut slots = Vec::with_capacity(SLOTS);
-                let mut is_vram = false;
-                for _ in 0..SLOTS {
-                    let (slot, vram) = create_slot(
-                        device,
-                        hal_dev,
-                        raw_device,
-                        vk_device,
-                        &mem_props,
-                        get_memory_fd,
-                        width,
-                        height,
-                    )?;
-                    is_vram = vram;
-                    slots.push(slot);
-                }
-                Ok((slots, is_vram))
-            })?
+        // as_hal 返回持锁 guard；建完 hal_tex 后先释放 guard 再调用 create_texture_from_hal，避免重入锁。
+        let (raw_slots, device_local) = unsafe {
+            let hal_dev = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or("dmabuf 需要 wgpu 的 Vulkan 后端(WGPU_BACKEND=vulkan)")?;
+            let raw_device = hal_dev.raw_device();
+            let vk_device = raw_device.handle();
+            let mem_props = hal_dev
+                .shared_instance()
+                .raw_instance()
+                .get_physical_device_memory_properties(hal_dev.raw_physical_device());
+            let get_memory_fd = load_get_memory_fd(vk_device)?;
+            let mut raw_slots = Vec::with_capacity(SLOTS);
+            let mut is_vram = false;
+            for _ in 0..SLOTS {
+                let (fd, stride, hal_tex, vram) = create_hal_slot(
+                    &hal_dev,
+                    raw_device,
+                    vk_device,
+                    &mem_props,
+                    get_memory_fd,
+                    width,
+                    height,
+                )?;
+                is_vram = vram;
+                raw_slots.push((fd, stride, hal_tex));
+            }
+            (raw_slots, is_vram)
         };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("aria dmabuf"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+        let slots = raw_slots
+            .into_iter()
+            .map(|(fd, stride, hal_tex)| {
+                let texture = unsafe {
+                    device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                        hal_tex,
+                        &desc,
+                        wgpu_types::TextureUses::UNINITIALIZED,
+                        false,
+                    )
+                };
+                Slot { fd, stride, texture }
+            })
+            .collect::<Vec<_>>();
         log::info!(
             "[kde] dmabuf 零拷贝就绪:{}x{} × {} 槽(线性 tiling, {})",
             width,
@@ -144,11 +168,17 @@ impl Exporter {
         let device = renderer.device();
         if self.first_frame {
             self.first_frame = false;
-            let _ = device.poll(wgpu::PollType::WaitForSubmissionIndex(sub));
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: sub,
+                timeout: None,
+            });
             return Some(self.slots[idx].stride as u32);
         }
         if let Some((prev_idx, prev_sub)) = self.pending.replace((idx, sub)) {
-            let _ = device.poll(wgpu::PollType::WaitForSubmissionIndex(prev_sub));
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: prev_sub,
+                timeout: None,
+            });
             return Some(self.slots[prev_idx].stride as u32);
         }
         None
@@ -276,8 +306,7 @@ fn select_dmabuf_memory_type(
     None
 }
 
-fn create_slot(
-    device: &wgpu::Device,
+fn create_hal_slot(
     hal_dev: &wgpu::hal::vulkan::Device,
     raw_device: &ash::Device,
     vk_device: vk::Device,
@@ -289,7 +318,7 @@ fn create_slot(
     ) -> vk::Result,
     width: u32,
     height: u32,
-) -> Result<(Slot, bool), String> {
+) -> Result<(OwnedFd, u64, wgpu::hal::vulkan::Texture, bool), String> {
     let _ = vk_device;
     let mut ext_image = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -357,6 +386,7 @@ fn create_slot(
         format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu_types::TextureUses::COPY_DST,
         memory_flags: wgpu::hal::MemoryFlags::empty(),
+        texture_binding_view_dimension: None,
         view_formats: vec![],
     };
     // DropCallback 要求 Send + Sync;用地址避免裸指针的 auto-trait 问题。
@@ -369,23 +399,14 @@ fn create_slot(
         })
     };
     let hal_tex = unsafe {
-        wgpu::hal::vulkan::Device::texture_from_raw(image, &hal_desc, Some(drop_cb))
+        hal_dev.texture_from_raw(
+            image,
+            &hal_desc,
+            Some(drop_cb),
+            wgpu::hal::vulkan::TextureMemory::External,
+        )
     };
-    let desc = wgpu::TextureDescriptor {
-        label: Some("aria dmabuf"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    };
-    let _ = hal_dev;
-    let texture = unsafe {
-        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_tex, &desc)
-    };
-    Ok((Slot { fd, stride: layout.row_pitch, texture }, is_vram))
+    Ok((fd, layout.row_pitch, hal_tex, is_vram))
 }
 
 fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> std::io::Result<()> {

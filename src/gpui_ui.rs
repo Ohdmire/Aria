@@ -19,8 +19,8 @@ use gpui::StatefulInteractiveElement;
 use gpui::AnimationExt;
 use serde_json::json;
 use gpui::{
-    div, px, rgb, rgba, Application, Context, FocusHandle, KeyDownEvent, MouseButton, Render,
-    Window, WindowOptions,
+    div, px, rgb, rgba, Context, FocusHandle, KeyDownEvent, MouseButton, Render, Window,
+    WindowOptions,
 };
 
 /// 应用数据目录(Windows `%APPDATA%\com.ohdmire.aria`,Linux XDG,
@@ -1002,7 +1002,7 @@ enum TransportIcon {
 fn transport_icon_path(
     kind: TransportIcon,
     b: gpui::Bounds<gpui::Pixels>,
-) -> Option<gpui::Path<gpui::Pixels>> {
+) -> Option<gpui::Path> {
     let s = f32::from(b.size.width) / 16.0;
     let p = |x: f32, y: f32| {
         gpui::point(b.origin.x + gpui::px(x * s), b.origin.y + gpui::px(y * s))
@@ -3186,7 +3186,7 @@ impl App {
 
     // ---- 文本编辑 ----
 
-    fn begin_edit(&mut self, field: Field, window: &mut Window) {
+    fn begin_edit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         // 进入快捷键捕获:先注销当前注册,否则按同一组合会被系统先吞掉,捕获不到
         if Self::is_hotkey(field) {
             let _ = crate::hotkeys::apply(false, None, None, None);
@@ -3216,7 +3216,7 @@ impl App {
         }
         self.edit = Some(Editor { field, buf: value });
         if let Some(h) = self.focus.get(&field) {
-            window.focus(h);
+            window.focus(h, cx);
         }
     }
 
@@ -4708,7 +4708,7 @@ impl App {
                                     .max_h(px(420.0))
                                     .overflow_y_scroll()
                                     .track_scroll(&self.menu_scroll)
-                                    .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
+                                    .on_scroll(cx.listener(|_t, _e, _w, cx| cx.notify()))
                                     .flex()
                                     .flex_col()
                                     .children(items),
@@ -4929,7 +4929,7 @@ impl App {
         let (frac, ratio) = {
             let st = handle.0.borrow();
             let off = f32::from(st.base_handle.offset().y);
-            let max = f32::from(st.base_handle.max_offset().height);
+            let max = f32::from(st.base_handle.max_offset().y);
             let view = f32::from(st.base_handle.bounds().size.height);
             let ratio = if view + max > 0.0 { (view / (view + max)).clamp(0.05, 1.0) } else { 1.0 };
             let frac = if max > 0.0 { (off / max).clamp(0.0, 1.0) } else { 0.0 };
@@ -5151,7 +5151,7 @@ impl App {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _e, window, cx| {
-                    this.begin_edit(field, window);
+                    this.begin_edit(field, window, cx);
                     this.edit_armed = true;
                     cx.notify();
                 }),
@@ -5340,7 +5340,7 @@ impl App {
             .relative()
             .flex_1()
             .min_h(px(0.0))
-            .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
+            .on_scroll(cx.listener(|_t, _e, _w, cx| cx.notify()))
             .child(list)
             .child(self.lib_scrollbar(cx));
         div()
@@ -5391,7 +5391,7 @@ impl App {
         h: &gpui::ScrollHandle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let max: f32 = h.max_offset().height.into();
+        let max: f32 = h.max_offset().y.into();
         let view: f32 = h.bounds().size.height.into();
         // 不需要滚动(或还没量出高度):不画条,也不留 1px 缝隙
         if max <= 0.5 {
@@ -5411,7 +5411,7 @@ impl App {
         // 像素 → 滚动偏移(负值,和 gpui 内部一致;句柄按值捕获,供 'static 回调使用)
         let h_seek = h.clone();
         let seek = move |track_top: f32, track_h: f32, pointer_y: f32| {
-            let max: f32 = h_seek.max_offset().height.into();
+            let max: f32 = h_seek.max_offset().y.into();
             let view: f32 = h_seek.bounds().size.height.into();
             if max <= 0.0 {
                 return;
@@ -6879,7 +6879,7 @@ impl App {
             .flex_1()
             .min_h(px(0.0))
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
+            .on_scroll(cx.listener(|_t, _e, _w, cx| cx.notify()))
             .on_drag_move::<usize>(cx.listener(|this, e: &gpui::DragMoveEvent<usize>, _w, cx| {
                 let src = *e.drag(cx);
                 let n = this.queue.len();
@@ -6999,7 +6999,7 @@ impl App {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.settings_scroll)
-            .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
+            .on_scroll(cx.listener(|_t, _e, _w, cx| cx.notify()))
             .flex()
             .flex_col()
             .pl(px(12.0))
@@ -9901,7 +9901,7 @@ impl App {
                                             .pr(px(12.0))
                                             .overflow_y_scroll()
                                             .track_scroll(&self.about_thanks_scroll)
-                                            .on_scroll_wheel(cx.listener(|_t, _e, _w, cx| cx.notify()))
+                                            .on_scroll(cx.listener(|_t, _e, _w, cx| cx.notify()))
                                             .flex()
                                             .flex_col()
                                             .gap_1()
@@ -10046,7 +10046,7 @@ pub fn run() {
     }
     // 开机自启的命令行带 --hidden:不弹出主窗口,只留托盘。
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    Application::new().run(move |cx: &mut gpui::App| {
+    gpui_platform::application().run(move |cx: &mut gpui::App| {
         // 主窗口按「普通窗口」打开(不是最大化),尺寸用上次记下的、没有就用
         // 默认 1180×720,再按显示器留边收缩 —— 以前直接以最大化启动
         // (gpui:Maximized → zoom()),用户既不能拖边框改大小,看着也像
@@ -10126,103 +10126,115 @@ pub fn run() {
                 });
             }
         }
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             #[cfg(target_os = "linux")]
             let _ = crate::kde::restore_wallpaper();
             cx.quit();
         })
         .detach();
-        let mut view_slot: Option<gpui::Entity<App>> = None;
-        if let Ok(handle) = cx.open_window(options, |window, cx| {
-            // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
-            #[cfg(windows)]
-            {
-                if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
-                    if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
-                        let raw = w32.hwnd.get();
-                        MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
-                        crate::win::watch_ask(raw);
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            let view_slot: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<App>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let view_slot_inner = view_slot.clone();
+            if let Ok(handle) = cx
+                .open_window(options, move |window, cx| {
+                    // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
+                    #[cfg(windows)]
+                    {
+                        if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
+                            if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
+                                let raw = w32.hwnd.get();
+                                MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
+                                crate::win::watch_ask(raw);
+                            }
+                        }
                     }
+                    let view = cx.new(App::new);
+                    let close_view = view.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        on_should_close(window, cx, &close_view)
+                    });
+                    *view_slot_inner.borrow_mut() = Some(view.clone());
+                    view
+                })
+                .await
+            {
+                cx.update(|cx| {
+                    if start_hidden {
+                        // Windows:窗口创建时就不显示。Linux:最小化,和「最小化到托盘」同一行为。
+                        #[cfg(windows)]
+                        crate::win::block_ask();
+                        #[cfg(not(windows))]
+                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    } else {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
+                    *WINDOW.lock().unwrap() = Some(handle);
+                });
+            }
+            // 兜底轮询:窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
+            // 曲终自动切歌/进度/曲库结果都会停。这里只做"后台兜底 + 有变化才 notify",
+            // 它不限制帧率(界面刷新是逐帧的,见 render 里的 request_animation_frame)。
+            // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到 App 方法上。
+            let view = view_slot.borrow_mut().take();
+            let weak = cx.update(|cx| {
+                let Some(view) = view else {
+                    return None;
+                };
+                let weak = view.downgrade();
+                {
+                    let w = weak.clone();
+                    cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.activate_window(cx);
+                            cx.notify();
+                        });
+                    });
                 }
-            }
-            let view = cx.new(App::new);
-            let close_view = view.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                on_should_close(window, cx, &close_view)
+                {
+                    let w = weak.clone();
+                    cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.step(-1);
+                            cx.notify();
+                        });
+                    });
+                }
+                {
+                    let w = weak.clone();
+                    cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.toggle_pause();
+                            cx.notify();
+                        });
+                    });
+                }
+                {
+                    let w = weak.clone();
+                    cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.step(1);
+                            cx.notify();
+                        });
+                    });
+                }
+                let quit_view = weak.clone();
+                cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
+                    // 退出前把窗口尺寸等最后一次改动落盘
+                    let _ = quit_view.update(cx, |this, _| this.persist());
+                    #[cfg(target_os = "linux")]
+                    let _ = crate::kde::restore_wallpaper();
+                    std::process::exit(0);
+                });
+                crate::tray::init(cx);
+                Some(weak)
             });
-            view_slot = Some(view.clone());
-            view
-        }) {
-            if start_hidden {
-                // Windows:窗口创建时就不显示。Linux:最小化,和「最小化到托盘」同一行为。
-                #[cfg(windows)]
-                crate::win::block_ask();
-                #[cfg(not(windows))]
-                let _ = handle.update(cx, |_, window, _| window.minimize_window());
-            } else {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-            }
-            *WINDOW.lock().unwrap() = Some(handle);
-        }
-        // 兜底轮询:窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
-        // 曲终自动切歌/进度/曲库结果都会停。这里只做"后台兜底 + 有变化才 notify",
-        // 它不限制帧率(界面刷新是逐帧的,见 render 里的 request_animation_frame)。
-        // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到 App 方法上。
-        if let Some(view) = view_slot.clone() {
-            let weak = view.downgrade();
-            {
-                let w = weak.clone();
-                cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.activate_window(cx);
-                        cx.notify();
-                    });
-                });
-            }
-            {
-                let w = weak.clone();
-                cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.step(-1);
-                        cx.notify();
-                    });
-                });
-            }
-            {
-                let w = weak.clone();
-                cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.toggle_pause();
-                        cx.notify();
-                    });
-                });
-            }
-            {
-                let w = weak.clone();
-                cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.step(1);
-                        cx.notify();
-                    });
-                });
-            }
-            let quit_view = weak.clone();
-            cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
-                // 退出前把窗口尺寸等最后一次改动落盘
-                let _ = quit_view.update(cx, |this, _| this.persist());
-                #[cfg(target_os = "linux")]
-                let _ = crate::kde::restore_wallpaper();
-                std::process::exit(0);
-            });
-            crate::tray::init(cx);
-        }
-        if let Some(view) = view_slot {
-            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            if let Some(weak) = weak {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
-                    if view
+                    if weak
                         .update(cx, |this, cx| {
                             if this.poll(cx) {
                                 cx.notify();
@@ -10233,9 +10245,9 @@ pub fn run() {
                         break;
                     }
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
     });
 }
 
@@ -10427,7 +10439,7 @@ mod drag_slot_tests {
     /// 快捷键捕获:gpui 的按键事件 → 快捷键文本,且必须能被真正注册用的解析器接受。
     #[test]
     fn hotkey_capture_maps_keystrokes() {
-        let chord = |s: &str| {
+        let chord = |s: &'static str| {
             let ks = gpui::Keystroke::parse(s).expect("keystroke 应能解析");
             hotkey_chord_text(&ks)
         };

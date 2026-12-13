@@ -149,12 +149,12 @@ impl DuplicateSurfaceRenderer {
         raw_window: raw_window_handle::RawWindowHandle,
         monitors: Vec<(i32, i32, u32, u32)>,
     ) -> Result<Self, String> {
-        let mut descriptor = wgpu::InstanceDescriptor::default();
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
-        let instance = wgpu::Instance::new(&descriptor);
+        let instance = wgpu::Instance::new(descriptor);
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: raw_display,
+                raw_display_handle: Some(raw_display),
                 raw_window_handle: raw_window,
             })
         }
@@ -164,6 +164,7 @@ impl DuplicateSurfaceRenderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             },
         ))
         .map_err(|e| format!("没有支持该窗口的 GPU 适配器({e})"))?;
@@ -176,7 +177,7 @@ impl DuplicateSurfaceRenderer {
         let caps = surface.get_capabilities(renderer.adapter());
         let surface_format = if caps.formats.iter().any(|f| *f == wgpu::TextureFormat::Bgra8Unorm) {
             wgpu::TextureFormat::Bgra8Unorm
-        } else if let Some(f) = caps.formats.iter().find(|f| !f.is_srgb()) {
+        } else if let Some(f) = caps.formats.iter().find(|f| !f.has_srgb_suffix()) {
             *f
         } else {
             caps.formats
@@ -219,8 +220,8 @@ impl DuplicateSurfaceRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("duplicate blit layout"),
-            bind_group_layouts: &[&tex_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&tex_layout)],
+            immediate_size: 0,
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("duplicate blit pipeline"),
@@ -244,7 +245,7 @@ impl DuplicateSurfaceRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let target_view = renderer.target_view();
@@ -255,7 +256,7 @@ impl DuplicateSurfaceRenderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -296,7 +297,10 @@ impl DuplicateSurfaceRenderer {
 
     fn detach_surface(&mut self) {
         if let Some(index) = self.inflight.take() {
-            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
         }
         self.surface = None;
         self.surface_size = (0, 0);
@@ -331,6 +335,7 @@ impl DuplicateSurfaceRenderer {
                 &wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     format: self.surface_format,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
                     width,
                     height,
                     present_mode: wgpu::PresentMode::Fifo,
@@ -351,16 +356,27 @@ impl DuplicateSurfaceRenderer {
             return false;
         };
         let frame = match surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                drop(frame);
                 self.surface_size = (0, 0);
                 self.resize(w, h);
                 return false;
             }
-            Err(_) => return false,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface_size = (0, 0);
+                self.resize(w, h);
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return false,
         };
         if let Some(index) = self.inflight.take() {
-            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
         }
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.renderer.encode_scene(list, clear);
@@ -370,6 +386,7 @@ impl DuplicateSurfaceRenderer {
                 label: Some("duplicate blit pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -384,6 +401,7 @@ impl DuplicateSurfaceRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.blit_pipeline);
             pass.set_bind_group(0, &self.blit_bind, &[]);
@@ -401,8 +419,8 @@ impl DuplicateSurfaceRenderer {
                 }
             }
         }
-        self.inflight = Some(self.queue.submit(Some(encoder.finish())));
-        frame.present();
+        self.inflight = self.queue.submit(Some(encoder.finish()));
+        self.queue.present(frame);
         true
     }
 }

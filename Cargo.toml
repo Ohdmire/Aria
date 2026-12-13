@@ -12,13 +12,13 @@ cc = "1"
 embed-resource = "3"
 
 [dependencies]
-osu_replay_render = { git = "https://github.com/Ohdmire/osu-replay-render.git", branch = "master" }
+osu_replay_render = { git = "https://github.com/Ohdmire/osu-replay-render.git", branch = "upgrade-wgpu31" }
 
 raw-window-handle = "0.6"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 
 anyhow = "1"
-wgpu = "25"
+wgpu = "31.0.1"
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +40,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 # ---------- Windows:桌面挂接 + WASAPI 设备事件 ----------
 # 前端:GPUI(原 Tauri 已移除)
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 # 系统托盘:Windows/macOS/Linux 统一实现(菜单就是 gpui::MenuItem + Action)
 gpui-tray = "0.3"
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
@@ -91,13 +92,11 @@ signal-hook = "0.3"
 # dmabuf 零拷贝输出(Vulkan external memory)
 ash = "0.38"
 # 与 wgpu 同版本的 wgpu-types:hal 纹理描述里的 TextureUses
-wgpu-types = "25"
+wgpu-types = "31.0.1"
 
 
-# gpui 依赖的 xattr 0.2.3 引用了 libc::ENOATTR,新版 libc 在 Linux 上删了
-# 这个常量,本地打补丁(见 vendor/xattr)。
 [patch.crates-io]
-xattr = { path = "vendor/xattr" }
+gpui-tray = { path = "vendor/gpui-tray" }
 
 [profile.dev]
 opt-level = 1
