@@ -424,6 +424,246 @@ struct PlayStatus {
 struct Editor {
     field: Field,
     buf: String,
+    /// 光标字节偏移(始终落在 UTF-8 字符边界上)。
+    cursor: usize,
+    /// 选区锚点字节偏移(`anchor == cursor` 表示无选区)。
+    anchor: usize,
+    /// 鼠标左键拖拽选区中。
+    dragging: bool,
+}
+
+impl Editor {
+    fn new(field: Field, buf: String) -> Self {
+        let len = buf.len();
+        Self {
+            field,
+            buf,
+            cursor: len,
+            anchor: len,
+            dragging: false,
+        }
+    }
+
+    fn snap_boundary(&self, pos: usize) -> usize {
+        let mut p = pos.min(self.buf.len());
+        while p > 0 && !self.buf.is_char_boundary(p) {
+            p -= 1;
+        }
+        p
+    }
+
+    fn selection(&self) -> std::ops::Range<usize> {
+        let a = self.snap_boundary(self.anchor);
+        let b = self.snap_boundary(self.cursor);
+        a.min(b)..a.max(b)
+    }
+
+    fn has_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
+    fn selected_text(&self) -> &str {
+        &self.buf[self.selection()]
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.buf.len();
+    }
+
+    fn move_to(&mut self, pos: usize, extend: bool) {
+        let p = self.snap_boundary(pos);
+        self.cursor = p;
+        if !extend {
+            self.anchor = p;
+        }
+    }
+
+    fn prev_char(&self, pos: usize) -> usize {
+        let p = self.snap_boundary(pos);
+        self.buf[..p]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn next_char(&self, pos: usize) -> usize {
+        let p = self.snap_boundary(pos);
+        self.buf[p..]
+            .chars()
+            .next()
+            .map(|c| p + c.len_utf8())
+            .unwrap_or(self.buf.len())
+    }
+
+    fn prev_word(&self, pos: usize) -> usize {
+        let p = self.snap_boundary(pos);
+        let mut it = self.buf[..p].char_indices().rev().peekable();
+        while let Some(&(_, c)) = it.peek() {
+            if !is_word_char(c) {
+                it.next();
+            } else {
+                break;
+            }
+        }
+        let mut out = 0;
+        while let Some((i, c)) = it.next() {
+            if is_word_char(c) {
+                out = i;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn next_word(&self, pos: usize) -> usize {
+        let p = self.snap_boundary(pos);
+        let mut it = self.buf[p..].char_indices().peekable();
+        while let Some(&(_, c)) = it.peek() {
+            if is_word_char(c) {
+                it.next();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(i, c)) = it.peek() {
+            if !is_word_char(c) {
+                it.next();
+            } else {
+                return p + i;
+            }
+        }
+        self.buf.len()
+    }
+
+    fn select_word_at(&mut self, pos: usize) {
+        if self.buf.is_empty() {
+            self.anchor = 0;
+            self.cursor = 0;
+            return;
+        }
+        let p = self.snap_boundary(pos);
+        let target_char = self.buf[p..]
+            .chars()
+            .next()
+            .or_else(|| self.buf[..p].chars().next_back());
+        let Some(ch) = target_char else { return };
+        let cls = char_class(ch);
+        let mut start = p;
+        for (i, c) in self.buf[..p].char_indices().rev() {
+            if char_class(c) == cls {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        let mut end = p;
+        for (i, c) in self.buf[p..].char_indices() {
+            if char_class(c) == cls {
+                end = p + i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.anchor = start;
+        self.cursor = end;
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        let r = self.selection();
+        self.buf.drain(r.clone());
+        self.cursor = r.start;
+        self.anchor = r.start;
+        true
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        self.delete_selection();
+        let pos = self.snap_boundary(self.cursor);
+        self.buf.insert_str(pos, text);
+        let next = pos + text.len();
+        self.cursor = next;
+        self.anchor = next;
+    }
+
+    fn backspace(&mut self, word: bool) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let prev = if word {
+            self.prev_word(self.cursor)
+        } else {
+            self.prev_char(self.cursor)
+        };
+        self.buf.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.anchor = prev;
+        true
+    }
+
+    fn delete_forward(&mut self, word: bool) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        if self.cursor >= self.buf.len() {
+            return false;
+        }
+        let next = if word {
+            self.next_word(self.cursor)
+        } else {
+            self.next_char(self.cursor)
+        };
+        self.buf.drain(self.cursor..next);
+        self.anchor = self.cursor;
+        true
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        self.buf.clear();
+        self.cursor = 0;
+        self.anchor = 0;
+        true
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if is_word_char(c) {
+        1
+    } else {
+        2
+    }
+}
+
+/// 文本框最近一次绘制的布局与 shaped line,供鼠标点击/拖拽命中字符偏移。
+#[derive(Clone)]
+struct TextFieldLayout {
+    bounds: gpui::Bounds<gpui::Pixels>,
+    line: Option<gpui::ShapedLine>,
+    scroll_x: f32,
+}
+
+/// 文本框右键菜单状态。
+#[derive(Clone, Copy)]
+struct EditCtxMenu {
+    field: Field,
+    pos: (f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -864,6 +1104,8 @@ struct App {
     collections: Vec<String>,
     // 过滤/排序
     search: String,
+    /// 搜索去抖序号:连续输入/删除时只有最后一次会触发过滤排序。
+    search_seq: u64,
     star_min: f64,
     star_max: f64,
     sort: SortKey,
@@ -890,6 +1132,8 @@ struct App {
     status: Arc<Mutex<PlayStatus>>,
     // 文本编辑
     edit: Option<Editor>,
+    edit_ctx: Option<EditCtxMenu>,
+    text_layouts: std::rc::Rc<std::cell::RefCell<HashMap<Field, TextFieldLayout>>>,
     focus: HashMap<Field, FocusHandle>,
     // 反馈
     toast: Option<(String, Instant)>,
@@ -1203,6 +1447,7 @@ impl App {
             cover_paths: HashMap::new(),
             collections: Vec::new(),
             search: String::new(),
+            search_seq: 0,
             sort: SortKey::Added,
             desc: true,
             sb_only,
@@ -1221,6 +1466,8 @@ impl App {
             child: None,
             status: Arc::new(Mutex::new(PlayStatus::default())),
             edit: None,
+            edit_ctx: None,
+            text_layouts: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
             focus,
             toast: None,
             about: false,
@@ -1467,6 +1714,8 @@ impl App {
     }
 
     fn apply_filter(&mut self) {
+        // 任何直接触发的过滤都作废尚在等待的搜索去抖定时器
+        self.search_seq = self.search_seq.wrapping_add(1);
         let q = self.search.to_lowercase();
         let coll_md5: Option<HashSet<String>> = self.settings.collection.as_ref().and_then(|name| {
             let lib = self.lib.as_ref()?;
@@ -3214,10 +3463,156 @@ impl App {
                 }
             }
         }
-        self.edit = Some(Editor { field, buf: value });
+        self.edit = Some(Editor::new(field, value));
         if let Some(h) = self.focus.get(&field) {
             window.focus(h, cx);
         }
+    }
+
+    /// 曲库搜索去抖:连续输入/删除时延迟 150ms 再过滤排序,避免每次按键全量扫曲库。
+    /// 清空搜索框时立即还原列表,手感更跟手。
+    fn schedule_search_filter(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_empty() {
+            self.apply_filter();
+            return;
+        }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_seq == seq {
+                    this.apply_filter();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_search_after_edit(&mut self, field: Field, immediate: bool, cx: &mut Context<Self>) {
+        if field != Field::Search {
+            return;
+        }
+        if let Some(ed) = &self.edit {
+            if ed.field == Field::Search {
+                self.search = ed.buf.clone();
+            }
+        }
+        if immediate {
+            self.apply_filter();
+        } else {
+            self.schedule_search_filter(cx);
+        }
+    }
+
+    fn hit_test_field(&self, field: Field, mouse_x: gpui::Pixels) -> usize {
+        let layouts = self.text_layouts.borrow();
+        if let Some(layout) = layouts.get(&field) {
+            if let Some(line) = &layout.line {
+                let rel_x = mouse_x - layout.bounds.origin.x + px(layout.scroll_x);
+                return line.closest_index_for_x(rel_x.max(px(0.0)));
+            }
+        }
+        self.edit
+            .as_ref()
+            .filter(|ed| ed.field == field)
+            .map(|ed| ed.buf.len())
+            .unwrap_or(0)
+    }
+
+    fn filter_paste_text(field: Field, raw: &str) -> String {
+        if Self::field_kind(field).is_some() {
+            raw.chars()
+                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect()
+        } else {
+            // 单行输入框:换行折叠为空格,剔除其它控制字符
+            let mut out = String::with_capacity(raw.len());
+            let mut prev_nl = false;
+            for c in raw.chars() {
+                if c == '\r' || c == '\n' {
+                    if !prev_nl {
+                        out.push(' ');
+                        prev_nl = true;
+                    }
+                } else if !c.is_control() {
+                    out.push(c);
+                    prev_nl = false;
+                }
+            }
+            out
+        }
+    }
+
+    fn edit_copy(&self, field: Field, cx: &mut Context<Self>) -> bool {
+        let Some(ed) = self.edit.as_ref().filter(|e| e.field == field) else {
+            return false;
+        };
+        if !ed.has_selection() {
+            return false;
+        }
+        write_clipboard(ed.selected_text().to_string(), cx);
+        true
+    }
+
+    fn edit_cut(&mut self, field: Field, cx: &mut Context<Self>) -> bool {
+        let copied = {
+            let Some(ed) = self.edit.as_mut().filter(|e| e.field == field) else {
+                return false;
+            };
+            if !ed.has_selection() {
+                return false;
+            }
+            let text = ed.selected_text().to_string();
+            ed.delete_selection();
+            text
+        };
+        write_clipboard(copied, cx);
+        self.sync_search_after_edit(field, false, cx);
+        true
+    }
+
+    fn edit_paste(&mut self, field: Field, cx: &mut Context<Self>) -> bool {
+        let Some(raw) = read_clipboard(cx) else {
+            return false;
+        };
+        let clean = Self::filter_paste_text(field, &raw);
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(ed) = self.edit.as_mut().filter(|e| e.field == field) else {
+            return false;
+        };
+        ed.insert_str(&clean);
+        self.sync_search_after_edit(field, false, cx);
+        true
+    }
+
+    fn edit_select_all(&mut self, field: Field) -> bool {
+        let Some(ed) = self.edit.as_mut().filter(|e| e.field == field) else {
+            return false;
+        };
+        if ed.buf.is_empty() {
+            return false;
+        }
+        ed.select_all();
+        true
+    }
+
+    fn edit_clear(&mut self, field: Field, cx: &mut Context<Self>) -> bool {
+        let changed = {
+            let Some(ed) = self.edit.as_mut().filter(|e| e.field == field) else {
+                return false;
+            };
+            ed.clear()
+        };
+        if changed {
+            self.sync_search_after_edit(field, true, cx);
+        }
+        changed
     }
 
     /// 数值内联输入:任何按钮点击前先落账。
@@ -3237,6 +3632,7 @@ impl App {
             Field::Search => {
                 self.search = ed.buf;
                 self.apply_filter();
+                return;
             }
             Field::LazerDir => {
                 self.settings.lazer_dir = opt(text);
@@ -3339,39 +3735,114 @@ impl App {
             cx.notify();
             return;
         }
+        let mods = ev.keystroke.modifiers;
+        let cmd = mods.control || mods.platform;
+        let key = ev.keystroke.key.as_str();
+        if self.edit_ctx.is_some() && key == "escape" {
+            self.edit_ctx = None;
+            cx.notify();
+            return;
+        }
+        // 快捷键:Ctrl/Cmd + A / C / X / V
+        if cmd && !mods.alt {
+            match key {
+                "a" | "A" => {
+                    self.edit_select_all(field);
+                    cx.notify();
+                    return;
+                }
+                "c" | "C" => {
+                    self.edit_copy(field, cx);
+                    return;
+                }
+                "x" | "X" => {
+                    if self.edit_cut(field, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                "v" | "V" => {
+                    if self.edit_paste(field, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some(ed) = &mut self.edit else { return };
         if ed.field != field {
             return;
         }
         let mut commit = false;
-        match ev.keystroke.key.as_str() {
+        let mut text_changed = false;
+        match key {
+            "left" => {
+                if !mods.shift && ed.has_selection() {
+                    let start = ed.selection().start;
+                    ed.move_to(start, false);
+                } else {
+                    let pos = if cmd {
+                        ed.prev_word(ed.cursor)
+                    } else {
+                        ed.prev_char(ed.cursor)
+                    };
+                    ed.move_to(pos, mods.shift);
+                }
+            }
+            "right" => {
+                if !mods.shift && ed.has_selection() {
+                    let end = ed.selection().end;
+                    ed.move_to(end, false);
+                } else {
+                    let pos = if cmd {
+                        ed.next_word(ed.cursor)
+                    } else {
+                        ed.next_char(ed.cursor)
+                    };
+                    ed.move_to(pos, mods.shift);
+                }
+            }
+            "home" => {
+                ed.move_to(0, mods.shift);
+            }
+            "end" => {
+                let end = ed.buf.len();
+                ed.move_to(end, mods.shift);
+            }
             "backspace" => {
-                ed.buf.pop();
+                text_changed = ed.backspace(cmd);
+            }
+            "delete" => {
+                text_changed = ed.delete_forward(cmd);
             }
             "escape" => {
                 self.edit = None;
+                self.edit_ctx = None;
             }
             "enter" => commit = true,
             _ => {
-                if let Some(ch) = &ev.keystroke.key_char {
-                    if Self::field_kind(field).is_some() {
-                        if ch.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
-                            ed.buf.push_str(ch);
+                if !cmd && !mods.alt {
+                    if let Some(ch) = &ev.keystroke.key_char {
+                        let clean: String = if Self::field_kind(field).is_some() {
+                            ch.chars()
+                                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                                .collect()
+                        } else {
+                            ch.chars().filter(|c| !c.is_control()).collect()
+                        };
+                        if !clean.is_empty() {
+                            ed.insert_str(&clean);
+                            text_changed = true;
                         }
-                    } else {
-                        ed.buf.push_str(ch);
                     }
                 }
             }
         }
-        if field == Field::Search {
-            if let Some(ed) = &self.edit {
-                self.search = ed.buf.clone();
-            }
-            self.apply_filter();
-        }
         if commit {
             self.commit_edit();
+        } else if text_changed {
+            self.sync_search_after_edit(field, false, cx);
         }
         cx.notify();
     }
@@ -3835,17 +4306,32 @@ fn pick_text(a: &str, b: &str, unicode: bool) -> String {
 /// 不依赖输入 serial —— gpui 内置的 write_to_clipboard 用的是 KeyPress
 /// serial,纯鼠标点击时会被合成器丢掉,表现就是"点了没复制"。arboard
 /// 失败时再退回 gpui。
+/// 写入系统剪贴板:优先走 arboard(Wayland 下不依赖 KeyPress serial),失败回退 GPUI。
+fn write_clipboard(text: String, cx: &mut gpui::App) {
+    let ok = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text.clone()))
+        .is_ok();
+    if !ok {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    }
+}
+
+/// 读取系统剪贴板:优先 arboard,失败或空时回退 GPUI。
+fn read_clipboard(cx: &gpui::App) -> Option<String> {
+    if let Ok(text) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
 fn copy_on_click(
     text: String,
     cx: &mut Context<App>,
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
     cx.listener(move |_this, _e, _w, cx| {
-        let ok = arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(text.clone()))
-            .is_ok();
-        if !ok {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-        }
+        write_clipboard(text.clone(), cx);
     })
 }
 
@@ -4527,6 +5013,9 @@ impl Render for App {
                     this.edit_armed = false;
                 } else if this.edit.is_some() {
                     this.commit_num_edit();
+                    if this.edit.as_ref().is_some_and(|e| e.field == Field::Search) {
+                        this.commit_edit();
+                    }
                     // 捕获中途点了别处:丢掉草稿并恢复原来的注册
                     if this.edit.as_ref().is_some_and(|e| Self::is_hotkey(e.field)) {
                         this.edit = None;
@@ -4535,6 +5024,35 @@ impl Render for App {
                     cx.notify();
                 }
             }))
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _w, cx| {
+                let dragging_field = this
+                    .edit
+                    .as_ref()
+                    .filter(|ed| ed.dragging)
+                    .map(|ed| ed.field);
+                let Some(field) = dragging_field else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    if let Some(ed) = this.edit.as_mut() {
+                        ed.dragging = false;
+                    }
+                    return;
+                }
+                let idx = this.hit_test_field(field, e.position.x);
+                if let Some(ed) = this.edit.as_mut() {
+                    if ed.field == field && ed.cursor != idx {
+                        ed.move_to(idx, true);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _e, _w, _cx| {
+                    if let Some(ed) = this.edit.as_mut() {
+                        ed.dragging = false;
+                    }
+                }),
+            )
             .size_full()
             .overflow_hidden()
             .flex()
@@ -4586,6 +5104,9 @@ impl Render for App {
         }
         if self.ctx_multi || self.ctx.is_some() {
             root = root.child(gpui::deferred(self.ctx_menu(cx)).with_priority(30));
+        }
+        if self.edit_ctx.is_some() {
+            root = root.child(gpui::deferred(self.edit_ctx_menu(cx)).with_priority(31));
         }
         if self.star_popup {
             root = root.child(self.star_popup_modal(cx));
@@ -5114,12 +5635,192 @@ impl App {
 
     fn text_field(&self, field: Field, value: &str, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.edit.as_ref().is_some_and(|e| e.field == field);
+        let is_hotkey = Self::is_hotkey(field);
         let shown = if active {
             self.edit.as_ref().map(|e| e.buf.clone()).unwrap_or_default()
         } else {
             value.to_string()
         };
         let handle = self.focus.get(&field).cloned();
+
+        if is_hotkey {
+            let mut el = div()
+                .id(gpui::ElementId::Name(format!("tf{field:?}").into()))
+                .w(px(width))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(pal().line2))
+                .border_1()
+                .border_color(if active { rgb(pal().accent) } else { rgb(pal().line) })
+                .text_sm()
+                .child(if active {
+                    if shown.is_empty() {
+                        // 捕获中:提示"按键",不是让你打字
+                        crate::t!("field.capture").to_string()
+                    } else {
+                        format!("{}▏", shown)
+                    }
+                } else if shown.is_empty() {
+                    crate::t!("field.unset").to_string()
+                } else {
+                    shown
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, window, cx| {
+                        this.begin_edit(field, window, cx);
+                        this.edit_armed = true;
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(move |this, ev, _w, cx| {
+                    this.on_key(field, ev, cx);
+                }));
+            if let Some(h) = handle {
+                el = el.track_focus(&h);
+            }
+            return el;
+        }
+
+        let sel_range = if active {
+            self.edit.as_ref().map(|e| e.selection()).unwrap_or(0..0)
+        } else {
+            0..0
+        };
+        let cursor = if active {
+            self.edit.as_ref().map(|e| e.cursor).unwrap_or(shown.len())
+        } else {
+            shown.len()
+        };
+        let placeholder = if !active && shown.is_empty() {
+            match field {
+                Field::Search => crate::t!("btn.search").to_string(),
+                _ => "…".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let is_placeholder = !active && shown.is_empty();
+        let display_text = if is_placeholder { placeholder } else { shown };
+        let text_color = if is_placeholder {
+            gpui::Hsla::from(rgb(pal().dim))
+        } else {
+            gpui::Hsla::from(rgb(pal().text))
+        };
+        let accent = pal().accent;
+        let sel_bg = rgba((accent << 8) | 0x55);
+        let caret_color = rgb(accent);
+        let layouts = self.text_layouts.clone();
+
+        let text_canvas = gpui::canvas(
+            move |bounds, window, _cx| {
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let shaped = if display_text.is_empty() {
+                    None
+                } else {
+                    let run = gpui::TextRun {
+                        len: display_text.len(),
+                        font: style.font(),
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    Some(window.text_system().shape_line(
+                        display_text.clone().into(),
+                        font_size,
+                        &[run],
+                        None,
+                    ))
+                };
+                let mut scroll_x = layouts
+                    .borrow()
+                    .get(&field)
+                    .map(|l| l.scroll_x)
+                    .unwrap_or(0.0);
+                let view_w: f32 = bounds.size.width.into();
+                if active {
+                    if let Some(line) = &shaped {
+                        let line_w: f32 = line.width.into();
+                        let caret_x: f32 = line.x_for_index(cursor).into();
+                        if line_w <= view_w {
+                            scroll_x = 0.0;
+                        } else {
+                            let margin = 2.0_f32;
+                            if caret_x - scroll_x > view_w - margin {
+                                scroll_x = (caret_x - (view_w - margin)).max(0.0);
+                            } else if caret_x < scroll_x {
+                                scroll_x = caret_x.max(0.0);
+                            }
+                            let max_scroll = (line_w - view_w + margin).max(0.0);
+                            scroll_x = scroll_x.clamp(0.0, max_scroll);
+                        }
+                    } else {
+                        scroll_x = 0.0;
+                    }
+                } else {
+                    scroll_x = 0.0;
+                }
+                layouts.borrow_mut().insert(
+                    field,
+                    TextFieldLayout {
+                        bounds,
+                        line: if is_placeholder { None } else { shaped.clone() },
+                        scroll_x,
+                    },
+                );
+                (shaped, scroll_x)
+            },
+            move |bounds, (shaped, scroll_x), window, cx| {
+                let line_height = window.line_height();
+                let text_y = bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
+                let origin = gpui::point(bounds.origin.x - px(scroll_x), text_y);
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    if active && sel_range.start < sel_range.end {
+                        if let Some(line) = &shaped {
+                            let x0 = (bounds.origin.x + line.x_for_index(sel_range.start) - px(scroll_x))
+                                .max(bounds.origin.x);
+                            let x1 = (bounds.origin.x + line.x_for_index(sel_range.end) - px(scroll_x))
+                                .min(bounds.origin.x + bounds.size.width);
+                            if x1 > x0 {
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds::from_corners(
+                                        gpui::point(x0, bounds.origin.y + px(1.0)),
+                                        gpui::point(x1, bounds.origin.y + bounds.size.height - px(1.0)),
+                                    ),
+                                    sel_bg,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(line) = &shaped {
+                        let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                    }
+                    if active {
+                        let cx_off = shaped
+                            .as_ref()
+                            .map(|line| line.x_for_index(cursor))
+                            .unwrap_or(px(0.0));
+                        let caret_x = (bounds.origin.x + cx_off - px(scroll_x))
+                            .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - px(1.5));
+                        let caret_h = (bounds.size.height - px(4.0)).max(px(12.0));
+                        let caret_y = bounds.origin.y + (bounds.size.height - caret_h) * 0.5;
+                        window.paint_quad(gpui::fill(
+                            gpui::Bounds::new(
+                                gpui::point(caret_x, caret_y),
+                                gpui::size(px(1.5), caret_h),
+                            ),
+                            caret_color,
+                        ));
+                    }
+                });
+            },
+        )
+        .w_full()
+        .h(px(20.0));
+
         let mut el = div()
             .id(gpui::ElementId::Name(format!("tf{field:?}").into()))
             .w(px(width))
@@ -5130,29 +5831,75 @@ impl App {
             .border_1()
             .border_color(if active { rgb(pal().accent) } else { rgb(pal().line) })
             .text_sm()
-            .child(if active {
-                if shown.is_empty() && Self::is_hotkey(field) {
-                    // 捕获中:提示"按键",不是让你打字
-                    crate::t!("field.capture").to_string()
-                } else {
-                    format!("{}▏", shown)
-                }
-            } else if shown.is_empty() {
-                match field {
-                    Field::Search => crate::t!("btn.search").to_string(),
-                    Field::HotkeyPrev | Field::HotkeyToggle | Field::HotkeyNext => {
-                        crate::t!("field.unset").to_string()
-                    }
-                    _ => "…".to_string(),
-                }
-            } else {
-                shown
-            })
+            .overflow_hidden()
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(text_canvas)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _e, window, cx| {
-                    this.begin_edit(field, window, cx);
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    this.edit_ctx = None;
+                    let was_active = this.edit.as_ref().is_some_and(|ed| ed.field == field);
+                    if !was_active {
+                        this.begin_edit(field, window, cx);
+                    } else if let Some(h) = this.focus.get(&field) {
+                        window.focus(h, cx);
+                    }
+                    let idx = this.hit_test_field(field, e.position.x);
+                    if let Some(ed) = this.edit.as_mut() {
+                        if ed.field == field {
+                            if e.click_count >= 3 {
+                                ed.select_all();
+                                ed.dragging = false;
+                            } else if e.click_count == 2 {
+                                ed.select_word_at(idx);
+                                ed.dragging = false;
+                            } else {
+                                ed.move_to(idx, e.modifiers.shift);
+                                ed.dragging = true;
+                            }
+                        }
+                    }
                     this.edit_armed = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.ctx = None;
+                    this.ctx_multi = false;
+                    let was_active = this.edit.as_ref().is_some_and(|ed| ed.field == field);
+                    if !was_active {
+                        this.begin_edit(field, window, cx);
+                        let idx = this.hit_test_field(field, e.position.x);
+                        if let Some(ed) = this.edit.as_mut() {
+                            if ed.field == field {
+                                ed.move_to(idx, false);
+                            }
+                        }
+                    } else {
+                        if let Some(h) = this.focus.get(&field) {
+                            window.focus(h, cx);
+                        }
+                        let has_sel = this
+                            .edit
+                            .as_ref()
+                            .is_some_and(|ed| ed.field == field && ed.has_selection());
+                        if !has_sel {
+                            let idx = this.hit_test_field(field, e.position.x);
+                            if let Some(ed) = this.edit.as_mut() {
+                                if ed.field == field {
+                                    ed.move_to(idx, false);
+                                }
+                            }
+                        }
+                    }
+                    this.edit_armed = true;
+                    this.edit_ctx = Some(EditCtxMenu {
+                        field,
+                        pos: (e.position.x.into(), e.position.y.into()),
+                    });
                     cx.notify();
                 }),
             )
@@ -9351,6 +10098,169 @@ impl App {
             )
     }
 
+    /// 文本框右键菜单(剪切/复制/粘贴/全选/清除)。
+    fn edit_ctx_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(menu) = self.edit_ctx else {
+            return div().into_any_element();
+        };
+        let field = menu.field;
+        let (mut x, mut y) = menu.pos;
+        let (win_w, win_h) = self.last_size;
+        let menu_w = 160.0_f32;
+        let menu_h = 160.0_f32;
+        if win_w > 0.0 && x + menu_w > win_w - 8.0 {
+            x = (win_w - menu_w - 8.0).max(8.0);
+        }
+        if win_h > 0.0 && y + menu_h > win_h - 8.0 {
+            y = (win_h - menu_h - 8.0).max(8.0);
+        }
+
+        let ed = self.edit.as_ref().filter(|e| e.field == field);
+        let has_sel = ed.is_some_and(|e| e.has_selection());
+        let has_text = ed.is_some_and(|e| !e.buf.is_empty());
+
+        let items: Vec<gpui::AnyElement> = vec![
+            self.edit_ctx_item(crate::t!("menu.cut"), "cut", field, has_sel, cx)
+                .into_any_element(),
+            self.edit_ctx_item(crate::t!("menu.copy"), "copy", field, has_sel, cx)
+                .into_any_element(),
+            self.edit_ctx_item(crate::t!("menu.paste"), "paste", field, true, cx)
+                .into_any_element(),
+            self.edit_ctx_item(crate::t!("btn.select_all"), "select_all", field, has_text, cx)
+                .into_any_element(),
+            self.edit_ctx_item(crate::t!("btn.clear"), "clear", field, has_text, cx)
+                .into_any_element(),
+        ];
+
+        let menu_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>> =
+            std::rc::Rc::new(std::cell::Cell::new(None));
+        let bounds_sink = menu_bounds.clone();
+        let mb_left = menu_bounds.clone();
+        let mb_right = menu_bounds;
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .block_mouse_except_scroll()
+            .on_children_prepainted(move |children, _w, _cx| {
+                if let Some(b) = children.first() {
+                    let x0: f32 = b.origin.x.into();
+                    let y0: f32 = b.origin.y.into();
+                    bounds_sink.set(Some((
+                        x0,
+                        y0,
+                        x0 + f32::from(b.size.width),
+                        y0 + f32::from(b.size.height),
+                    )));
+                }
+            })
+            .id("edit-ctx-layer")
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _w, cx| {
+                    let inside = mb_left.get().is_some_and(|(x0, y0, x1, y1)| {
+                        let px: f32 = e.position.x.into();
+                        let py: f32 = e.position.y.into();
+                        px >= x0 && px <= x1 && py >= y0 && py <= y1
+                    });
+                    if inside {
+                        this.edit_armed = true;
+                        return;
+                    }
+                    this.edit_ctx = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _w, cx| {
+                    let inside = mb_right.get().is_some_and(|(x0, y0, x1, y1)| {
+                        let px: f32 = e.position.x.into();
+                        let py: f32 = e.position.y.into();
+                        px >= x0 && px <= x1 && py >= y0 && py <= y1
+                    });
+                    if inside {
+                        this.edit_armed = true;
+                        return;
+                    }
+                    this.edit_ctx = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("edit-ctx-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .bg(rgb(pal().panel))
+                    .border_1()
+                    .border_color(rgb(pal().line))
+                    .py_1()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    fn edit_ctx_item(
+        &self,
+        label: &'static str,
+        action: &'static str,
+        field: Field,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut el = div()
+            .id(gpui::ElementId::Name(format!("edit-ctx-{action}").into()))
+            .px_3()
+            .py_1()
+            .text_sm()
+            .text_color(if enabled { rgb(pal().text) } else { rgb(pal().dim) })
+            .child(label);
+        if enabled {
+            el = el
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(pal().line2)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _e, window, cx| {
+                        cx.stop_propagation();
+                        this.edit_armed = true;
+                        match action {
+                            "cut" => {
+                                this.edit_cut(field, cx);
+                            }
+                            "copy" => {
+                                this.edit_copy(field, cx);
+                            }
+                            "paste" => {
+                                this.edit_paste(field, cx);
+                            }
+                            "select_all" => {
+                                this.edit_select_all(field);
+                            }
+                            "clear" => {
+                                this.edit_clear(field, cx);
+                            }
+                            _ => {}
+                        }
+                        this.edit_ctx = None;
+                        if let Some(h) = this.focus.get(&field) {
+                            window.focus(h, cx);
+                        }
+                        cx.notify();
+                    }),
+                );
+        }
+        el
+    }
+
     /// 队列右键菜单(单选/多选)。
     fn ctx_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (x, y) = self.ctx_pos;
@@ -10574,5 +11484,53 @@ mod mods_tests {
         assert_eq!(toggle_mod(8 | 512, 1024), 8 | 512 | 1024);
         assert_eq!(mods_label(1024), "FL");
         assert_eq!(mods_label(8 | 1024), "HD+FL");
+    }
+
+    #[test]
+    fn editor_selection_unicode_and_editing() {
+        let mut ed = Editor::new(Field::Search, "千本桜 osu!".into());
+        assert_eq!(ed.cursor, ed.buf.len());
+        assert!(!ed.has_selection());
+
+        // 全选后替换
+        ed.select_all();
+        assert_eq!(ed.selected_text(), "千本桜 osu!");
+        ed.insert_str("初音ミク hello world");
+        assert_eq!(ed.buf, "初音ミク hello world");
+        assert!(!ed.has_selection());
+
+        // 按词回退选区(Shift+Ctrl+Left 等价)
+        let prev = ed.prev_word(ed.cursor);
+        ed.move_to(prev, true);
+        assert_eq!(ed.selected_text(), "world");
+        ed.insert_str("osu");
+        assert_eq!(ed.buf, "初音ミク hello osu");
+
+        // 双击选中单词
+        let hello_pos = ed.buf.find("hello").unwrap() + 2;
+        ed.select_word_at(hello_pos);
+        assert_eq!(ed.selected_text(), "hello");
+        assert!(ed.delete_selection());
+        assert_eq!(ed.buf, "初音ミク  osu");
+
+        // Backspace / Delete 正确处理多字节 UTF-8 字符
+        let end_cjk = "初音ミク".len();
+        ed.move_to(end_cjk, false);
+        assert!(ed.backspace(false));
+        assert_eq!(ed.buf, "初音ミ  osu");
+        assert!(ed.delete_forward(false));
+        assert_eq!(ed.buf, "初音ミ osu");
+    }
+
+    #[test]
+    fn paste_text_sanitizes_newlines_and_numbers() {
+        assert_eq!(
+            App::filter_paste_text(Field::Search, "line1\r\nline2\n\tline3"),
+            "line1 line2 line3"
+        );
+        assert_eq!(
+            App::filter_paste_text(Field::NumSpeed, "1.25x\n"),
+            "1.25"
+        );
     }
 }
