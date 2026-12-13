@@ -4609,7 +4609,7 @@ dependencies = [
 [[package]]
 name = "osu_replay_render"
 version = "0.15.11"
-source = "git+https://github.com/Ohdmire/osu-replay-render.git?branch=upgrade-wgpu31#588933e94db8e90ce51db2045103af57a7d56ac3"
+source = "git+https://github.com/Ohdmire/osu-replay-render.git#588933e94db8e90ce51db2045103af57a7d56ac3"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",
