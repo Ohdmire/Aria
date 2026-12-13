@@ -1,0 +1,38 @@
+# 统一换行,避免 Windows(core.autocrlf=true)签出的脚本在 WSL / Arch 上
+# 报 "bad interpreter: /usr/bin/env: 'bash\r'" —— 这是 packaging/arch 在
+# Linux 上最典型的"脚本无法用"。
+* text=auto
+.gitattributes text eol=lf
+.gitignore     text eol=lf
+
+# 必须在 Linux / macOS 上保持 LF 的文本
+*.sh        text eol=lf
+PKGBUILD*   text eol=lf
+*.in        text eol=lf
+*.desktop   text eol=lf
+*.toml      text eol=lf
+*.lock      text eol=lf
+*.rs        text eol=lf
+*.md        text eol=lf
+*.txt       text eol=lf
+*.json      text eol=lf
+*.yml       text eol=lf
+*.qml       text eol=lf
+*.js        text eol=lf
+*.mjs       text eol=lf
+
+# NSIS / PowerShell 用 CRLF(编辑器与 makensis 的默认预期)
+*.nsi       text eol=crlf
+*.ps1       text eol=crlf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# 二进制,禁止任何换行转换
+*.png       binary
+*.ico       binary
+*.exe       binary
+*.dll       binary
+*.so        binary
+*.o         binary
+*.zst       binary
+*.pkg.tar.* binary

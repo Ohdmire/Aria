@@ -13,6 +13,6 @@ foreach ($s in $samples.CounterSamples) {
 foreach ($k in $byProc.Keys) {
     $p = Get-Process -Id $k -ErrorAction SilentlyContinue
     if ($p -and ($p.ProcessName -match 'aria' -or ($Pids -contains $k))) {
-        '{0,-8} pid={1,-7} local={2,8:N1} MB  shared(non-local)={3,8:N1} MB' -f $p.ProcessName, $k, ($byProc[$k].Local/1MB), ($byProc[$key].Shared/1MB)
+        '{0,-8} pid={1,-7} local={2,8:N1} MB  shared(non-local)={3,8:N1} MB' -f $p.ProcessName, $k, ($byProc[$k].Local/1MB), ($byProc[$k].Shared/1MB)
     }
 }

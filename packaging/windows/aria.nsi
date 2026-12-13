@@ -174,27 +174,31 @@ SectionEnd
 
 ; 把安装时选的语言写成 ASCII 文件。Unicode NSIS 的 FileWrite 会写成 UTF-16,
 ; 程序认 UTF-8 / UTF-16,但字节写最稳。
+;
+; 注意判断方向:静默安装(/S)时不会弹语言框,$LANGUAGE 还是 0(默认语言),
+; 此时"等于 English"是 false —— 用 if/else 写死成 zh-CN 会让英文系统的静默
+; 安装装出中文界面。所以只有明确选了简体中文才写 zh-CN,其余一律 en。
 Function WriteInstallLanguage
   CreateDirectory "$APPDATA\com.ohdmire.aria"
   FileOpen $R1 "$APPDATA\com.ohdmire.aria\install-language" w
-  ${If} $LANGUAGE = ${LANG_ENGLISH}
-    FileWriteByte $R1 101 ; e
-    FileWriteByte $R1 110 ; n
-  ${Else}
+  ${If} $LANGUAGE = ${LANG_SIMPCHINESE}
     FileWriteByte $R1 122 ; z
     FileWriteByte $R1 104 ; h
     FileWriteByte $R1 45  ; -
     FileWriteByte $R1 67  ; C
     FileWriteByte $R1 78  ; N
+  ${Else}
+    FileWriteByte $R1 101 ; e
+    FileWriteByte $R1 110 ; n
   ${EndIf}
   FileClose $R1
 FunctionEnd
 
 Function FinishShow
-  ${If} $LANGUAGE = ${LANG_ENGLISH}
-    SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:Launch ${APP_NAME}"
-  ${Else}
+  ${If} $LANGUAGE = ${LANG_SIMPCHINESE}
     SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:立即启动 ${APP_NAME}"
+  ${Else}
+    SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:Launch ${APP_NAME}"
   ${EndIf}
 FunctionEnd
 

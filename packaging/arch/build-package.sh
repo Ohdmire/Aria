@@ -23,6 +23,13 @@ for command in cargo makepkg tar zstd; do
     }
 done
 
+# makepkg 拒绝以 root 运行(常见误用是 sudo ./build-package.sh),
+# 提前拦下来,比等 makepkg 抛一堆错误清楚。
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+    printf '错误: 不要用 root/sudo 运行,makepkg 会拒绝构建\n' >&2
+    exit 1
+fi
+
 version=$(awk '
     $1 == "version" && $2 == "=" {
         gsub(/"/, "", $3); print $3; exit
@@ -40,13 +47,17 @@ mkdir -p "$src_root"
 
 printf '==> 从当前工作树生成源码归档 (aria-%s)\n' "$version"
 # 排除本地构建产物、Git 数据库和旧的 pacman 产物，保留工作区修改。
+# *-src.tar.* 必须能匹配 aria-<版本>-src.tar.zst(上一轮会把归档复制回本目录):
+# 写成 *.src.tar.* 匹配不上,每轮构建都会把旧归档套进新归档,体积逐轮膨胀。
 tar \
     --exclude='./.git' \
     --exclude='./target' \
+    --exclude='./dist' \
     --exclude='./packaging/arch/src' \
     --exclude='./packaging/arch/pkg' \
+    --exclude='./packaging/arch/build-*' \
     --exclude='./packaging/arch/*.pkg.tar.*' \
-    --exclude='./packaging/arch/*.src.tar.*' \
+    --exclude='./packaging/arch/*-src.tar.*' \
     -C "$root" -cf - . | tar -C "$src_root" -xf -
 
 archive="$work/aria-$version-src.tar.zst"
