@@ -102,6 +102,18 @@ pub struct Settings {
     /// 默认关,与 HUD/UR 同一套壁纸缺省。
     #[serde(default)]
     pub pp: bool,
+    /// BPM 计数器显示(HUD 开启时的子项,默认开,零额外计算开销)。
+    #[serde(default = "default_true")]
+    pub bpm: bool,
+    /// Argon Pro 判定计数显示(300 / 100 / 50 / Miss,HUD 开启时的子项,默认开)。
+    #[serde(default = "default_true")]
+    pub judgement_counter: bool,
+    /// Argon Pro 底部歌曲进度条显示(HUD 开启时的子项,默认开)。
+    #[serde(default = "default_true")]
+    pub song_progress: bool,
+    /// 休息段倒计时与进度遮罩(HUD 开启时的子项,默认开)。
+    #[serde(default = "default_true")]
+    pub break_overlay: bool,
     /// 减少打击动画(lazer "hit animations" 关闭态,#38371):判定命中的
     /// 圆圈 60ms 整体淡出替代弹出动画。默认关 = 完整动画。
     #[serde(default)]
@@ -393,6 +405,10 @@ impl Default for Settings {
             audio_offset_ms: 0.0,
             hud: false,
             pp: false,
+            bpm: true,
+            judgement_counter: true,
+            song_progress: true,
+            break_overlay: true,
             reduce_anim: false,
             kiai_flash: false,
             show_kiai_bar: true,
@@ -653,6 +669,36 @@ mod tests {
         assert!(legacy.show_kiai_bar, "缺字段 show_kiai_bar 应回落默认开");
         assert!(!d.start_from_preview, "从预览点起播默认关");
         assert!(!legacy.start_from_preview, "缺字段 start_from_preview 应回落默认关");
+    }
+
+    #[test]
+    fn hud_sub_options_defaults_and_compat() {
+        let d = Settings::default();
+        assert!(d.bpm);
+        assert!(d.judgement_counter);
+        assert!(d.song_progress);
+        assert!(d.break_overlay);
+
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert!(legacy.bpm);
+        assert!(legacy.judgement_counter);
+        assert!(legacy.song_progress);
+        assert!(legacy.break_overlay);
+
+        let mut custom = d;
+        custom.bpm = false;
+        custom.judgement_counter = false;
+        custom.song_progress = false;
+        custom.break_overlay = false;
+        let json = serde_json::to_string(&custom).unwrap();
+        let reread: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!reread.bpm);
+        assert!(!reread.judgement_counter);
+        assert!(!reread.song_progress);
+        assert!(!reread.break_overlay);
     }
 
     /// 全局快捷键默认关闭,且不预设任何组合(留给用户自行填写)。

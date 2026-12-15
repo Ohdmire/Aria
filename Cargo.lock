@@ -2305,7 +2305,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -2937,7 +2937,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -4609,7 +4609,7 @@ dependencies = [
 [[package]]
 name = "osu_replay_render"
 version = "0.15.11"
-source = "git+https://github.com/Ohdmire/osu-replay-render.git#f9680a58b5613e9c4192fafd246cceb061d1b74d"
+source = "git+https://github.com/Ohdmire/osu-replay-render.git#d7f6f5c766f31452fdbeb5c62e8d6bf9731216e4"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",

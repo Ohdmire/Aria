@@ -59,6 +59,29 @@ fn scene_max_long() -> u32 {
         .unwrap_or(SCENE_MAX_LONG)
 }
 
+#[derive(Clone, Copy)]
+struct HudOptions {
+    visible: bool,
+    pp_display: bool,
+    bpm_display: bool,
+    judgement_counter: bool,
+    song_progress: bool,
+    break_overlay: bool,
+}
+
+impl HudOptions {
+    fn apply_to(self, scene: &mut SceneState) {
+        scene.hud.visible = self.visible;
+        scene.hud.pp_display = self.pp_display;
+        scene.hud.bpm_display = self.bpm_display;
+        scene.hud.judgement_counter = self.judgement_counter;
+        scene.hud.song_progress = self.song_progress;
+        scene.hud.ur_bar = false; // autoplay 无 UR/热图意义,恒关
+        scene.hud.offset_heatmap = false;
+        scene.break_overlay = self.break_overlay;
+    }
+}
+
 const DUPLICATE_BLIT_SHADER: &str = r#"
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -1325,6 +1348,14 @@ struct WallApp {
     hud_visible: bool,
     /// PP 计数器开关(HUD 的子项;PP 时间线在加载期随 HUD 一起计算)。
     pp_display: bool,
+    /// BPM 计数器开关(HUD 的子项)。
+    bpm_display: bool,
+    /// Argon Pro 判定计数开关(HUD 的子项)。
+    judgement_counter: bool,
+    /// Argon Pro 底部歌曲进度条开关(HUD 的子项)。
+    song_progress: bool,
+    /// 休息段倒计时遮罩开关(HUD 的子项)。
+    break_overlay: bool,
     /// osu! 打击动画(true = 完整动画,默认;false = 减少模式:命中
     /// 圆圈 60ms 整体淡出)。实时生效(纯渲染旗标)。
     hit_animations: bool,
@@ -1528,6 +1559,10 @@ impl WallApp {
             list: DrawList::new(),
             hud_visible: false,
             pp_display: false,
+            bpm_display: true,
+            judgement_counter: true,
+            song_progress: true,
+            break_overlay: true,
             hit_animations: true,
             kiai_flash: false, // 壁纸刻意默认关闭 Legacy Kiai 节拍闪烁
             start_from_preview: false,
@@ -1593,6 +1628,17 @@ impl WallApp {
             self.atlas_limit = osu_replay_render::render::Renderer::probe_max_texture_dimension_2d();
         }
         self.atlas_limit
+    }
+
+    fn hud_options(&self) -> HudOptions {
+        HudOptions {
+            visible: self.hud_visible,
+            pp_display: self.pp_display,
+            bpm_display: self.bpm_display,
+            judgement_counter: self.judgement_counter,
+            song_progress: self.song_progress,
+            break_overlay: self.break_overlay,
+        }
     }
 
     /// 队列里是否已经有更新的 Load。用来在谱面解析或 GPU 构建前放弃
@@ -1831,8 +1877,7 @@ impl WallApp {
                     &resolved_skin,
                     target,
                     self.desk,
-                    self.hud_visible,
-                    self.pp_display,
+                    self.hud_options(),
                     self.hit_animations,
                     self.kiai_flash,
                     self.break_lighten,
@@ -2404,8 +2449,7 @@ impl WallApp {
             source,
             target,
             self.desk,
-            self.hud_visible,
-            self.pp_display,
+            self.hud_options(),
             self.hit_animations,
             self.kiai_flash,
             self.break_lighten,
@@ -3343,8 +3387,7 @@ impl WallApp {
         if self.window.is_some() {
             let (w, h) = self.scene_size;
             let mut scene = SceneState::new(game_data, w, h);
-            scene.hud.visible = self.hud_visible;
-            scene.hud.pp_display = self.pp_display;
+            self.hud_options().apply_to(&mut scene);
             scene.hit_animations = self.hit_animations;
             scene.kiai_flash = self.kiai_flash;
             scene.break_lighten = self.break_lighten;
@@ -3354,8 +3397,6 @@ impl WallApp {
             scene.snaking_out = self.snaking_out;
             scene.show_cursor_trail = self.cursor_trail;
             scene.show_cursor_ripples = self.cursor_ripples;
-            scene.hud.ur_bar = false; // autoplay 无 UR/热图意义,恒关
-            scene.hud.offset_heatmap = false;
             scene.gameplay_hidden = self.gameplay_hidden;
             scene.hidden = self.hd_on;
             scene.flashlight = self.fl_on;
@@ -4061,8 +4102,7 @@ fn finalize_render_gpu(
     skin: &skin::ResolvedSkin,
     target: Target,
     desk: (u32, u32),
-    hud: bool,
-    pp: bool,
+    hud_opts: HudOptions,
     hit_animations: bool,
     kiai_flash: bool,
     break_lighten: bool,
@@ -4153,8 +4193,7 @@ fn finalize_render_gpu(
     let sb_active = sb_layer.is_some();
 
     let mut scene = SceneState::new(game, w, h);
-    scene.hud.visible = hud;
-    scene.hud.pp_display = pp;
+    hud_opts.apply_to(&mut scene);
     scene.hit_animations = hit_animations;
     scene.kiai_flash = kiai_flash;
     scene.break_lighten = break_lighten;
@@ -4164,8 +4203,6 @@ fn finalize_render_gpu(
     scene.snaking_out = snaking_out;
     scene.show_cursor_trail = cursor_trail;
     scene.show_cursor_ripples = cursor_ripples;
-    scene.hud.ur_bar = false;
-    scene.hud.offset_heatmap = false;
     scene.gameplay_hidden = gameplay_hidden;
     scene.hidden = hd_on;
     scene.flashlight = fl_on;
@@ -4195,8 +4232,7 @@ fn prep_render_session(
     source: &MapSource,
     target: Target,
     desk: (u32, u32),
-    hud: bool,
-    pp: bool,
+    hud_opts: HudOptions,
     hit_animations: bool,
     kiai_flash: bool,
     break_lighten: bool,
@@ -4245,8 +4281,7 @@ fn prep_render_session(
         skin,
         target,
         desk,
-        hud,
-        pp,
+        hud_opts,
         hit_animations,
         kiai_flash,
         break_lighten,
@@ -4571,6 +4606,30 @@ impl WallApp {
                 // 热注入(同谱面同 mods 重跑一遍,不打断播放)
                 if on {
                     self.spawn_pp_backfill();
+                }
+            }
+            Command::SetBpm { on } => {
+                self.bpm_display = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.hud.bpm_display = on;
+                }
+            }
+            Command::SetJudgementCounter { on } => {
+                self.judgement_counter = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.hud.judgement_counter = on;
+                }
+            }
+            Command::SetSongProgress { on } => {
+                self.song_progress = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.hud.song_progress = on;
+                }
+            }
+            Command::SetBreakOverlay { on } => {
+                self.break_overlay = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.break_overlay = on;
                 }
             }
             Command::PpReady { seq, game } => {

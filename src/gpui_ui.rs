@@ -2369,6 +2369,10 @@ impl App {
             hits_volume,
             hud,
             pp,
+            bpm,
+            judgement_counter,
+            song_progress,
+            break_overlay,
             hit_anim,
             kiai_flash,
             brk_lighten,
@@ -2397,6 +2401,10 @@ impl App {
                 if s.hitsound { s.hits_volume } else { 0.0 },
                 s.hud,
                 s.pp,
+                s.bpm,
+                s.judgement_counter,
+                s.song_progress,
+                s.break_overlay,
                 !s.reduce_anim,
                 s.kiai_flash,
                 s.break_lighten,
@@ -2426,6 +2434,10 @@ impl App {
             json!({"cmd": "set_hits_volume", "v": hits_volume}),
             json!({"cmd": "set_hud", "on": hud}),
             json!({"cmd": "set_pp", "on": pp}),
+            json!({"cmd": "set_bpm", "on": bpm}),
+            json!({"cmd": "set_judgement_counter", "on": judgement_counter}),
+            json!({"cmd": "set_song_progress", "on": song_progress}),
+            json!({"cmd": "set_break_overlay", "on": break_overlay}),
             json!({"cmd": "set_hit_animations", "on": hit_anim}),
             json!({"cmd": "set_kiai_flash", "on": kiai_flash}),
             json!({"cmd": "set_start_from_preview", "on": start_from_preview}),
@@ -2470,6 +2482,10 @@ impl App {
             json!({"cmd": "set_flashlight", "on": s.flashlight}),
             json!({"cmd": "set_hud", "on": s.hud}),
             json!({"cmd": "set_pp", "on": s.pp}),
+            json!({"cmd": "set_bpm", "on": s.bpm}),
+            json!({"cmd": "set_judgement_counter", "on": s.judgement_counter}),
+            json!({"cmd": "set_song_progress", "on": s.song_progress}),
+            json!({"cmd": "set_break_overlay", "on": s.break_overlay}),
             json!({"cmd": "set_break_lighten", "on": s.break_lighten}),
             json!({"cmd": "set_hit_animations", "on": !s.reduce_anim}),
             json!({"cmd": "set_kiai_flash", "on": s.kiai_flash}),
@@ -2920,6 +2936,22 @@ impl App {
             "pp" => {
                 self.settings.pp = !self.settings.pp;
                 self.send(json!({"cmd": "set_pp", "on": self.settings.pp}));
+            }
+            "bpm" => {
+                self.settings.bpm = !self.settings.bpm;
+                self.send(json!({"cmd": "set_bpm", "on": self.settings.bpm}));
+            }
+            "judgement_counter" => {
+                self.settings.judgement_counter = !self.settings.judgement_counter;
+                self.send(json!({"cmd": "set_judgement_counter", "on": self.settings.judgement_counter}));
+            }
+            "song_progress" => {
+                self.settings.song_progress = !self.settings.song_progress;
+                self.send(json!({"cmd": "set_song_progress", "on": self.settings.song_progress}));
+            }
+            "break_overlay" => {
+                self.settings.break_overlay = !self.settings.break_overlay;
+                self.send(json!({"cmd": "set_break_overlay", "on": self.settings.break_overlay}));
             }
             "storyboard" => {
                 self.settings.storyboard = !self.settings.storyboard;
@@ -8048,8 +8080,6 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.storyboard"), s.storyboard, "storyboard", cx))
             .child(self.toggle_row("HD (Hidden)", s.hidden, "hidden", cx))
             .child(self.toggle_row("FL (Flashlight)", s.flashlight, "flashlight", cx))
-            .child(self.toggle_row("HUD", s.hud, "hud", cx))
-            .child(self.toggle_row(crate::t!("settings.pp"), s.pp, "pp", cx))
             .child(self.toggle_row(crate::t!("settings.hide_gameplay"), s.gameplay_hidden, "gameplay_hidden", cx))
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))
@@ -8057,6 +8087,13 @@ impl App {
             .child(self.slider_row(crate::t!("settings.bg_opacity"), "bg_opacity", s.bg_opacity, format!("{:.0}%", s.bg_opacity * 100.0), cx))
             .child(self.toggle_row(crate::t!("settings.snaking_in"), s.snaking_in, "snaking_in", cx))
             .child(self.toggle_row(crate::t!("settings.snaking_out"), s.snaking_out, "snaking_out", cx))
+            .child(section(crate::t!("section.hud")))
+            .child(self.toggle_row(crate::t!("settings.hud"), s.hud, "hud", cx))
+            .child(self.toggle_row(crate::t!("settings.bpm"), s.bpm, "bpm", cx))
+            .child(self.toggle_row(crate::t!("settings.pp"), s.pp, "pp", cx))
+            .child(self.toggle_row(crate::t!("settings.judgement_counter"), s.judgement_counter, "judgement_counter", cx))
+            .child(self.toggle_row(crate::t!("settings.break_overlay"), s.break_overlay, "break_overlay", cx))
+            .child(self.toggle_row(crate::t!("settings.song_progress"), s.song_progress, "song_progress", cx))
             .child(section(crate::t!("section.audio")))
             .child(self.toggle_row(crate::t!("settings.hitsound"), s.hitsound, "hitsound", cx))
             .child(self.toggle_row(crate::t!("settings.beatmap_hitsounds"), s.beatmap_hitsounds, "beatmap_hitsounds", cx))

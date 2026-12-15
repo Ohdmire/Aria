@@ -130,6 +130,14 @@ pub enum Command {
     /// PP 计数器开关(HUD 的子项,实时生效;PP 时间线在加载期随 HUD
     /// 一起计算,与该开关无关)。
     SetPp { on: bool },
+    /// BPM 计数器开关(HUD 的子项,实时生效)。
+    SetBpm { on: bool },
+    /// 判定计数开关(GREAT / OK / MEH / MISS,HUD 的子项,实时生效)。
+    SetJudgementCounter { on: bool },
+    /// Argon Pro 底部歌曲进度条开关(HUD 的子项,实时生效)。
+    SetSongProgress { on: bool },
+    /// 休息段倒计时遮罩开关(HUD 的子项,实时生效)。
+    SetBreakOverlay { on: bool },
     /// osu! 打击动画开关(on = 完整动画,默认;off = 减少模式:命中
     /// 圆圈 60ms 整体淡出,legacy 数字快速淡出 hack 绕过)。实时生效。
     SetHitAnimations { on: bool },
