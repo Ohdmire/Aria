@@ -2372,6 +2372,7 @@ impl App {
             bpm,
             judgement_counter,
             song_progress,
+            strain_graph,
             break_overlay,
             key_flow,
             hit_anim,
@@ -2406,6 +2407,7 @@ impl App {
                 s.bpm,
                 s.judgement_counter,
                 s.song_progress,
+                s.strain_graph,
                 s.break_overlay,
                 s.key_flow,
                 !s.reduce_anim,
@@ -2441,6 +2443,7 @@ impl App {
             json!({"cmd": "set_bpm", "on": bpm}),
             json!({"cmd": "set_judgement_counter", "on": judgement_counter}),
             json!({"cmd": "set_song_progress", "on": song_progress}),
+            json!({"cmd": "set_strain_graph", "on": strain_graph}),
             json!({"cmd": "set_break_overlay", "on": break_overlay}),
             json!({"cmd": "set_key_flow", "on": key_flow}),
             json!({"cmd": "set_hit_animations", "on": hit_anim}),
@@ -2491,6 +2494,7 @@ impl App {
             json!({"cmd": "set_bpm", "on": s.bpm}),
             json!({"cmd": "set_judgement_counter", "on": s.judgement_counter}),
             json!({"cmd": "set_song_progress", "on": s.song_progress}),
+            json!({"cmd": "set_strain_graph", "on": s.strain_graph}),
             json!({"cmd": "set_break_overlay", "on": s.break_overlay}),
             json!({"cmd": "set_key_flow", "on": s.key_flow}),
             json!({"cmd": "set_break_lighten", "on": s.break_lighten}),
@@ -2955,6 +2959,10 @@ impl App {
             "song_progress" => {
                 self.settings.song_progress = !self.settings.song_progress;
                 self.send(json!({"cmd": "set_song_progress", "on": self.settings.song_progress}));
+            }
+            "strain_graph" => {
+                self.settings.strain_graph = !self.settings.strain_graph;
+                self.send(json!({"cmd": "set_strain_graph", "on": self.settings.strain_graph}));
             }
             "break_overlay" => {
                 self.settings.break_overlay = !self.settings.break_overlay;
@@ -8105,6 +8113,7 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.judgement_counter"), s.judgement_counter, "judgement_counter", cx))
             .child(self.toggle_row(crate::t!("settings.break_overlay"), s.break_overlay, "break_overlay", cx))
             .child(self.toggle_row(crate::t!("settings.song_progress"), s.song_progress, "song_progress", cx))
+            .child(self.toggle_row(crate::t!("settings.strain_graph"), s.strain_graph, "strain_graph", cx))
             .child(self.toggle_row(crate::t!("settings.key_flow"), s.key_flow, "key_flow", cx))
             .child(section(crate::t!("section.audio")))
             .child(self.toggle_row(crate::t!("settings.hitsound"), s.hitsound, "hitsound", cx))

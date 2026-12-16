@@ -66,6 +66,7 @@ struct HudOptions {
     bpm_display: bool,
     judgement_counter: bool,
     song_progress: bool,
+    strain_graph: bool,
     break_overlay: bool,
     key_flow: bool,
 }
@@ -77,6 +78,7 @@ impl HudOptions {
         scene.hud.bpm_display = self.bpm_display;
         scene.hud.judgement_counter = self.judgement_counter;
         scene.hud.song_progress = self.song_progress;
+        scene.hud.strain_graph = self.strain_graph;
         scene.hud.key_flow = self.key_flow;
         scene.hud.ur_bar = false; // autoplay 无 UR/热图意义,恒关
         scene.hud.offset_heatmap = false;
@@ -1356,6 +1358,8 @@ struct WallApp {
     judgement_counter: bool,
     /// Argon Pro 底部歌曲进度条开关(HUD 的子项)。
     song_progress: bool,
+    /// Argon Pro 左上难度波形进度图开关(HUD 的子项)。
+    strain_graph: bool,
     /// 休息段倒计时遮罩开关(HUD 的子项)。
     break_overlay: bool,
     /// 按键瀑布流开关(HUD 的子项,默认关)。
@@ -1567,6 +1571,7 @@ impl WallApp {
             bpm_display: true,
             judgement_counter: true,
             song_progress: true,
+            strain_graph: true,
             break_overlay: true,
             key_flow: false,
             hit_animations: true,
@@ -1644,6 +1649,7 @@ impl WallApp {
             bpm_display: self.bpm_display,
             judgement_counter: self.judgement_counter,
             song_progress: self.song_progress,
+            strain_graph: self.strain_graph,
             break_overlay: self.break_overlay,
             key_flow: self.key_flow,
         }
@@ -4642,6 +4648,12 @@ impl WallApp {
                 self.song_progress = on;
                 if let Some(scene) = &mut self.scene {
                     scene.hud.song_progress = on;
+                }
+            }
+            Command::SetStrainGraph { on } => {
+                self.strain_graph = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.hud.strain_graph = on;
                 }
             }
             Command::SetBreakOverlay { on } => {

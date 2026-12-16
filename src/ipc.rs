@@ -138,6 +138,8 @@ pub enum Command {
     SetSongProgress { on: bool },
     /// 休息段倒计时遮罩开关(HUD 的子项,实时生效)。
     SetBreakOverlay { on: bool },
+    /// Argon Pro 左上难度波形进度图开关(HUD 的子项,实时生效)。
+    SetStrainGraph { on: bool },
     /// 按键瀑布流条状动画开关(HUD 的子项,实时生效)。
     SetKeyFlow { on: bool },
     /// osu! 打击动画开关(on = 完整动画,默认;off = 减少模式:命中

@@ -111,6 +111,9 @@ pub struct Settings {
     /// Argon Pro 底部歌曲进度条显示(HUD 开启时的子项,默认开)。
     #[serde(default = "default_true")]
     pub song_progress: bool,
+    /// Argon Pro 左上难度波形进度图(含 Miss/SB 标注,HUD 开启时的子项,默认开)。
+    #[serde(default = "default_true")]
+    pub strain_graph: bool,
     /// 休息段倒计时与进度遮罩(HUD 开启时的子项,默认开)。
     #[serde(default = "default_true")]
     pub break_overlay: bool,
@@ -414,6 +417,7 @@ impl Default for Settings {
             bpm: true,
             judgement_counter: true,
             song_progress: true,
+            strain_graph: true,
             break_overlay: true,
             key_flow: false,
             reduce_anim: false,
@@ -685,6 +689,7 @@ mod tests {
         assert!(d.bpm);
         assert!(d.judgement_counter);
         assert!(d.song_progress);
+        assert!(d.strain_graph);
         assert!(d.break_overlay);
         assert!(!d.key_flow);
 
@@ -695,6 +700,7 @@ mod tests {
         assert!(legacy.bpm);
         assert!(legacy.judgement_counter);
         assert!(legacy.song_progress);
+        assert!(legacy.strain_graph);
         assert!(legacy.break_overlay);
         assert!(!legacy.key_flow);
 
@@ -702,6 +708,7 @@ mod tests {
         custom.bpm = false;
         custom.judgement_counter = false;
         custom.song_progress = false;
+        custom.strain_graph = false;
         custom.break_overlay = false;
         custom.key_flow = true;
         let json = serde_json::to_string(&custom).unwrap();
@@ -709,6 +716,7 @@ mod tests {
         assert!(!reread.bpm);
         assert!(!reread.judgement_counter);
         assert!(!reread.song_progress);
+        assert!(!reread.strain_graph);
         assert!(!reread.break_overlay);
         assert!(reread.key_flow);
     }
