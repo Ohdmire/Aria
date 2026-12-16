@@ -20,7 +20,7 @@ use osu_replay_render::draw::{Atlas, DrawList};
 use osu_replay_render::scene::{Assets, SceneState};
 use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer};
 use osu_replay_render::surface::SurfaceRenderer;
-use osu_replay_render::{build_atlas, game, skin, CLEAR, Fonts, StoryboardSlots};
+use osu_replay_render::{build_atlas_with_fonts, game, skin, CLEAR, FontOverrides, Fonts, StoryboardSlots};
 use std::collections::HashMap;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
@@ -67,6 +67,7 @@ struct HudOptions {
     judgement_counter: bool,
     song_progress: bool,
     break_overlay: bool,
+    key_flow: bool,
 }
 
 impl HudOptions {
@@ -76,6 +77,7 @@ impl HudOptions {
         scene.hud.bpm_display = self.bpm_display;
         scene.hud.judgement_counter = self.judgement_counter;
         scene.hud.song_progress = self.song_progress;
+        scene.hud.key_flow = self.key_flow;
         scene.hud.ur_bar = false; // autoplay 无 UR/热图意义,恒关
         scene.hud.offset_heatmap = false;
         scene.break_overlay = self.break_overlay;
@@ -1356,6 +1358,8 @@ struct WallApp {
     song_progress: bool,
     /// 休息段倒计时遮罩开关(HUD 的子项)。
     break_overlay: bool,
+    /// 按键瀑布流开关(HUD 的子项,默认关)。
+    key_flow: bool,
     /// osu! 打击动画(true = 完整动画,默认;false = 减少模式:命中
     /// 圆圈 60ms 整体淡出)。实时生效(纯渲染旗标)。
     hit_animations: bool,
@@ -1437,6 +1441,7 @@ struct WallApp {
     /// 视频层解码与视频探测 / BGM 时长用,下次载入生效。
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
+    font_overrides: Option<FontOverrides>,
     /// 最近一次遮挡检测结果(含迟滞确认时间)。
     covered: bool,
     covered_at: Instant,
@@ -1563,6 +1568,7 @@ impl WallApp {
             judgement_counter: true,
             song_progress: true,
             break_overlay: true,
+            key_flow: false,
             hit_animations: true,
             kiai_flash: false, // 壁纸刻意默认关闭 Legacy Kiai 节拍闪烁
             start_from_preview: false,
@@ -1601,6 +1607,7 @@ impl WallApp {
             fs_paused: false,
             ffmpeg_bin: None,
             ffprobe_bin: None,
+            font_overrides: None,
             covered: false,
             covered_at: Instant::now(),
             #[cfg(windows)]
@@ -1638,6 +1645,7 @@ impl WallApp {
             judgement_counter: self.judgement_counter,
             song_progress: self.song_progress,
             break_overlay: self.break_overlay,
+            key_flow: self.key_flow,
         }
     }
 
@@ -1730,6 +1738,7 @@ impl WallApp {
         let dur_cache = self.dur_cache.clone();
         let pp_display = self.pp_display;
         let ffprobe_bin = self.ffprobe_bin.clone();
+        let font_overrides = self.font_overrides.clone();
         let want_dup = self.wants_duplicate_sink();
         let monitor_sizes: Vec<(u32, u32)> = if want_dup {
             #[cfg(windows)]
@@ -1759,6 +1768,7 @@ impl WallApp {
                     p,
                     pp_display,
                     ffprobe_bin,
+                    font_overrides,
                     render_cfg,
                     monitor_sizes,
                     library,
@@ -1856,6 +1866,7 @@ impl WallApp {
                             (w, h),
                             self.sb_enabled,
                             self.ffprobe_bin.as_deref(),
+                            self.font_overrides.as_ref(),
                             atlas_max,
                             &mut cancelled,
                         )? {
@@ -3070,13 +3081,14 @@ impl WallApp {
                 foreground: self.scene.as_ref().is_some_and(|s| s.storyboard_fg),
             });
             let max_dim = osu_replay_render::render::Renderer::probe_max_texture_dimension_2d();
-            let (mut atlas, fonts) = build_atlas(
+            let (mut atlas, fonts) = build_atlas_with_fonts(
                 bg_image,
                 Some(w as f32 / h.max(1) as f32),
                 None,
                 &mut resolved,
                 max_dim,
                 slots,
+                self.font_overrides.as_ref(),
             );
             surf.set_atlas(&atlas);
             atlas.release_cpu_copy();
@@ -3137,13 +3149,14 @@ impl WallApp {
         });
         let max_dim = osu_replay_render::render::Renderer::probe_max_texture_dimension_2d();
         if let Some(skin) = self.skin.as_mut() {
-            let (mut atlas, fonts) = build_atlas(
+            let (mut atlas, fonts) = build_atlas_with_fonts(
                 Some(img),
                 Some(w as f32 / h.max(1) as f32),
                 None,
                 skin,
                 max_dim,
                 slots,
+                self.font_overrides.as_ref(),
             );
             log::info!(
                 "超分热换({:?}): 图集重打包 {}x{}",
@@ -3713,6 +3726,7 @@ fn run_load_worker(
     p: LoadParams,
     pp_display: bool,
     ffprobe_bin: Option<PathBuf>,
+    font_overrides: Option<FontOverrides>,
     render_cfg: Option<(u32, u32, u32)>,
     _monitor_sizes: Vec<(u32, u32)>,
     library: Arc<Mutex<Library>>,
@@ -3909,6 +3923,7 @@ fn run_load_worker(
             (w, h),
             p.storyboard,
             ffprobe_bin.as_deref(),
+            font_overrides.as_ref(),
             atlas_max,
             cancelled,
         )? {
@@ -3947,6 +3962,7 @@ fn prep_render_cpu(
     scene_wh: (u32, u32),
     storyboard: bool,
     ffprobe_bin: Option<&std::path::Path>,
+    font_overrides: Option<&FontOverrides>,
     atlas_max_dim: u32,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<RenderCpuPrep>, String> {
@@ -4065,13 +4081,14 @@ fn prep_render_cpu(
     let slots = sb_parsed
         .as_ref()
         .map(|p| StoryboardSlots { width: sb_slot.0, height: sb_slot.1, foreground: p.has_foreground() });
-    let (atlas, fonts) = build_atlas(
+    let (atlas, fonts) = build_atlas_with_fonts(
         bg_image,
         Some(w as f32 / h.max(1) as f32),
         None,
         skin,
         atlas_max_dim,
         slots,
+        font_overrides,
     );
     if cancelled() {
         return Ok(None);
@@ -4270,6 +4287,7 @@ fn prep_render_session(
         scene_wh,
         storyboard,
         ffprobe_bin,
+        None,
         atlas_max_dim,
         &|| false,
     )?
@@ -4632,6 +4650,12 @@ impl WallApp {
                     scene.break_overlay = on;
                 }
             }
+            Command::SetKeyFlow { on } => {
+                self.key_flow = on;
+                if let Some(scene) = &mut self.scene {
+                    scene.hud.key_flow = on;
+                }
+            }
             Command::PpReady { seq, game } => {
                 // 过期任务(已切歌/重载):丢弃,不得把旧曲数据换上来
                 if seq != self.load_seq {
@@ -4664,6 +4688,21 @@ impl WallApp {
                 if let Some(scene) = &mut self.scene {
                     scene.break_lighten = on;
                 }
+            }
+            Command::SetTorusDir { dir } => {
+                self.font_overrides = match dir {
+                    Some(p) if !p.trim().is_empty() => match FontOverrides::from_dir(Path::new(&p)) {
+                        Ok(f) => {
+                            log::info!("已加载自定义 Torus 字体: {} ({})", p, f.summary());
+                            Some(f)
+                        }
+                        Err(e) => {
+                            log::warn!("自定义 Torus 字体目录不可用({p}): {e}，回退内置 Exo 2");
+                            None
+                        }
+                    },
+                    _ => None,
+                };
             }
             Command::SetCursor { on } => {
                 self.cursor_on = on;

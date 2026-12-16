@@ -138,6 +138,8 @@ pub enum Command {
     SetSongProgress { on: bool },
     /// 休息段倒计时遮罩开关(HUD 的子项,实时生效)。
     SetBreakOverlay { on: bool },
+    /// 按键瀑布流条状动画开关(HUD 的子项,实时生效)。
+    SetKeyFlow { on: bool },
     /// osu! 打击动画开关(on = 完整动画,默认;off = 减少模式:命中
     /// 圆圈 60ms 整体淡出,legacy 数字快速淡出 hack 绕过)。实时生效。
     SetHitAnimations { on: bool },
@@ -213,6 +215,8 @@ pub enum Command {
     /// 手动指定的 ffmpeg/ffprobe 完整路径(None = PATH 查找);下次载入生效。
     #[serde(rename_all = "camelCase")]
     SetFfmpegBins { ffmpeg: Option<String>, ffprobe: Option<String> },
+    /// 可选用户本地 Torus 字体目录(None = 内置 Exo 2);设置后下次图集打包生效。
+    SetTorusDir { dir: Option<String> },
     /// 内部命令:壁纸窗口被外部销毁后,延迟重挂桌面并恢复播放(父进程不发)。
     #[serde(skip_deserializing)]
     Reload,

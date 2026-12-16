@@ -195,6 +195,7 @@ settings.hitsound = 打击音效
 settings.hotkeys_enable = 启用全局快捷键
 settings.hud = 显示 HUD
 settings.judgement_counter = 判定计数
+settings.key_flow = 按键瀑布流
 settings.kiai_flash = Kiai 节拍闪烁
 settings.show_kiai_bar = 进度条显示 Kiai 段落
 settings.language = 语言

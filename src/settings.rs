@@ -114,6 +114,9 @@ pub struct Settings {
     /// 休息段倒计时与进度遮罩(HUD 开启时的子项,默认开)。
     #[serde(default = "default_true")]
     pub break_overlay: bool,
+    /// 按键瀑布流(lazer `FlowKeyCounterDisplay`,HUD 开启时的子项,默认关)。
+    #[serde(default)]
+    pub key_flow: bool,
     /// 减少打击动画(lazer "hit animations" 关闭态,#38371):判定命中的
     /// 圆圈 60ms 整体淡出替代弹出动画。默认关 = 完整动画。
     #[serde(default)]
@@ -161,6 +164,9 @@ pub struct Settings {
     /// 手动指定的 ffprobe 完整路径(视频探测 + BGM 时长;None = PATH 查找)。
     #[serde(default)]
     pub ffprobe: Option<String>,
+    /// 可选本地商业 Torus 字体目录(不随仓库分发);None = 内置 Exo 2。
+    #[serde(default)]
+    pub torus_dir: Option<String>,
     /// 背景亮度(0.0–1.0;谱面背景图与 storyboard 的混合基准)。
     #[serde(default = "default_bg_opacity")]
     pub bg_opacity: f32,
@@ -409,6 +415,7 @@ impl Default for Settings {
             judgement_counter: true,
             song_progress: true,
             break_overlay: true,
+            key_flow: false,
             reduce_anim: false,
             kiai_flash: false,
             show_kiai_bar: true,
@@ -423,6 +430,7 @@ impl Default for Settings {
             render_mode: default_render_mode(),
             ffmpeg: None,
             ffprobe: None,
+            torus_dir: None,
             bg_opacity: default_bg_opacity(),
             hidden: false,
             flashlight: false,
@@ -678,6 +686,7 @@ mod tests {
         assert!(d.judgement_counter);
         assert!(d.song_progress);
         assert!(d.break_overlay);
+        assert!(!d.key_flow);
 
         let legacy = serde_json::from_str::<Settings>(
             "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
@@ -687,18 +696,21 @@ mod tests {
         assert!(legacy.judgement_counter);
         assert!(legacy.song_progress);
         assert!(legacy.break_overlay);
+        assert!(!legacy.key_flow);
 
         let mut custom = d;
         custom.bpm = false;
         custom.judgement_counter = false;
         custom.song_progress = false;
         custom.break_overlay = false;
+        custom.key_flow = true;
         let json = serde_json::to_string(&custom).unwrap();
         let reread: Settings = serde_json::from_str(&json).unwrap();
         assert!(!reread.bpm);
         assert!(!reread.judgement_counter);
         assert!(!reread.song_progress);
         assert!(!reread.break_overlay);
+        assert!(reread.key_flow);
     }
 
     /// 全局快捷键默认关闭,且不预设任何组合(留给用户自行填写)。

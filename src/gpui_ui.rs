@@ -2373,6 +2373,7 @@ impl App {
             judgement_counter,
             song_progress,
             break_overlay,
+            key_flow,
             hit_anim,
             kiai_flash,
             brk_lighten,
@@ -2391,6 +2392,7 @@ impl App {
             fade,
             ffmpeg,
             ffprobe,
+            torus_dir,
             log_on,
             fps,
             start_from_preview,
@@ -2405,6 +2407,7 @@ impl App {
                 s.judgement_counter,
                 s.song_progress,
                 s.break_overlay,
+                s.key_flow,
                 !s.reduce_anim,
                 s.kiai_flash,
                 s.break_lighten,
@@ -2424,6 +2427,7 @@ impl App {
                 s.fade_audio,
                 s.ffmpeg.clone(),
                 s.ffprobe.clone(),
+                s.torus_dir.clone(),
                 s.log_enabled,
                 s.fps,
                 s.start_from_preview,
@@ -2438,6 +2442,7 @@ impl App {
             json!({"cmd": "set_judgement_counter", "on": judgement_counter}),
             json!({"cmd": "set_song_progress", "on": song_progress}),
             json!({"cmd": "set_break_overlay", "on": break_overlay}),
+            json!({"cmd": "set_key_flow", "on": key_flow}),
             json!({"cmd": "set_hit_animations", "on": hit_anim}),
             json!({"cmd": "set_kiai_flash", "on": kiai_flash}),
             json!({"cmd": "set_start_from_preview", "on": start_from_preview}),
@@ -2456,6 +2461,7 @@ impl App {
             json!({"cmd": "set_gameplay_hidden", "on": ghidden}),
             json!({"cmd": "set_fade", "on": fade}),
             json!({"cmd": "set_ffmpeg_bins", "ffmpeg": ffmpeg, "ffprobe": ffprobe}),
+            json!({"cmd": "set_torus_dir", "dir": torus_dir}),
             json!({"cmd": "set_log", "on": log_on}),
             // 帧率必须在起播前下发:子进程默认 0(跟随刷新率)
             json!({"cmd": "set_fps", "fps": fps}),
@@ -2486,6 +2492,7 @@ impl App {
             json!({"cmd": "set_judgement_counter", "on": s.judgement_counter}),
             json!({"cmd": "set_song_progress", "on": s.song_progress}),
             json!({"cmd": "set_break_overlay", "on": s.break_overlay}),
+            json!({"cmd": "set_key_flow", "on": s.key_flow}),
             json!({"cmd": "set_break_lighten", "on": s.break_lighten}),
             json!({"cmd": "set_hit_animations", "on": !s.reduce_anim}),
             json!({"cmd": "set_kiai_flash", "on": s.kiai_flash}),
@@ -2952,6 +2959,10 @@ impl App {
             "break_overlay" => {
                 self.settings.break_overlay = !self.settings.break_overlay;
                 self.send(json!({"cmd": "set_break_overlay", "on": self.settings.break_overlay}));
+            }
+            "key_flow" => {
+                self.settings.key_flow = !self.settings.key_flow;
+                self.send(json!({"cmd": "set_key_flow", "on": self.settings.key_flow}));
             }
             "storyboard" => {
                 self.settings.storyboard = !self.settings.storyboard;
@@ -8094,6 +8105,7 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.judgement_counter"), s.judgement_counter, "judgement_counter", cx))
             .child(self.toggle_row(crate::t!("settings.break_overlay"), s.break_overlay, "break_overlay", cx))
             .child(self.toggle_row(crate::t!("settings.song_progress"), s.song_progress, "song_progress", cx))
+            .child(self.toggle_row(crate::t!("settings.key_flow"), s.key_flow, "key_flow", cx))
             .child(section(crate::t!("section.audio")))
             .child(self.toggle_row(crate::t!("settings.hitsound"), s.hitsound, "hitsound", cx))
             .child(self.toggle_row(crate::t!("settings.beatmap_hitsounds"), s.beatmap_hitsounds, "beatmap_hitsounds", cx))
