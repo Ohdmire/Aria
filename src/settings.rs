@@ -289,6 +289,12 @@ pub struct Settings {
     /// 下一首组合键(默认留空)。
     #[serde(default)]
     pub hotkey_next: Option<String>,
+    /// Wallpaper Engine 控制信标联动开关（开启后由 WE 控制启停、暂停与音频输出）。
+    #[serde(default)]
+    pub we_bridge_enabled: bool,
+    /// Wallpaper Engine 控制信标本地 WebSocket 端口（仅绑定 127.0.0.1）。
+    #[serde(default = "default_we_bridge_port")]
+    pub we_bridge_port: u16,
     /// 谱面集个性设置(set_id → override);只包含用户改过的集。
     #[serde(default)]
     pub set_overrides: HashMap<String, SetOverride>,
@@ -388,6 +394,10 @@ fn default_master() -> f32 {
     0.6
 }
 
+fn default_we_bridge_port() -> u16 {
+    crate::we_bridge::DEFAULT_PORT
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -471,6 +481,8 @@ impl Default for Settings {
             hotkey_prev: None,
             hotkey_toggle: None,
             hotkey_next: None,
+            we_bridge_enabled: false,
+            we_bridge_port: default_we_bridge_port(),
             set_overrides: HashMap::new(),
             playlist: Vec::new(),
             playlist_pos: 0,
@@ -890,5 +902,27 @@ mod tests {
         assert!(!partial.gameplay_hidden, "未覆盖隐藏游玩画面跟随全局");
         assert_eq!(partial.bg_opacity, 1.0, "坏值钳位");
         assert_eq!(partial.audio_offset_ms, 0.0);
+    }
+
+    #[test]
+    fn we_bridge_defaults_and_legacy_compat() {
+        let d = Settings::default();
+        assert!(!d.we_bridge_enabled, "WE 联动默认关闭");
+        assert_eq!(d.we_bridge_port, crate::we_bridge::DEFAULT_PORT);
+
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert!(!legacy.we_bridge_enabled, "缺字段应回落关闭");
+        assert_eq!(legacy.we_bridge_port, crate::we_bridge::DEFAULT_PORT, "缺字段应回落默认端口");
+
+        let mut custom = d;
+        custom.we_bridge_enabled = true;
+        custom.we_bridge_port = 19888;
+        let json = serde_json::to_string(&custom).unwrap();
+        let reread: Settings = serde_json::from_str(&json).unwrap();
+        assert!(reread.we_bridge_enabled);
+        assert_eq!(reread.we_bridge_port, 19888);
     }
 }

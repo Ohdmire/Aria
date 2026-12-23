@@ -26,6 +26,10 @@ fn one() -> f32 {
     1.0
 }
 
+fn default_we_sample_rate() -> u32 {
+    48_000
+}
+
 /// lazer 谱面集的虚拟文件(零拷贝):谱面集内文件名 → files/ 内容寻址库
 /// blob 的实际路径。渲染端按名解析(.osu / 音频 / 背景 / storyboard 素材 /
 /// 视频),全程不复制。
@@ -219,6 +223,16 @@ pub enum Command {
     SetFfmpegBins { ffmpeg: Option<String>, ffprobe: Option<String> },
     /// 可选用户本地 Torus 字体目录(None = 内置 Exo 2);设置后下次图集打包生效。
     SetTorusDir { dir: Option<String> },
+    /// Wallpaper Engine 联动门控与音频代理状态（由主进程 `WeBridgeServer` 下发）。
+    SetWeControl {
+        enabled: bool,
+        active: bool,
+        paused: bool,
+        #[serde(default = "default_we_sample_rate")]
+        sample_rate: u32,
+    },
+    /// Wallpaper Engine 音频输出端上报的播放延迟（ms），用于画面时间轴补偿。
+    SetWeAudioDelay { ms: f32 },
     /// 内部命令:壁纸窗口被外部销毁后,延迟重挂桌面并恢复播放(父进程不发)。
     #[serde(skip_deserializing)]
     Reload,
@@ -293,12 +307,18 @@ pub enum Event {
         looping: bool,
         /// 实际渲染帧率(过去一秒的渲染帧数)。
         fps: u32,
+        /// 当前是否存在活跃的渲染表面（窗口 + GPU 会话已就绪）。
+        #[serde(default)]
+        rendering: bool,
     },
     /// 播放到结尾且未开启循环。
     Ended,
     /// 壁纸窗口被外部销毁(explorer 重启等),子进程稍后自动重挂恢复。
     Detached,
     Unloaded,
+    /// WE 音频代理服务已就绪/关闭时上报给主进程（0 = 关闭）。
+    #[serde(rename_all = "camelCase")]
+    WeAudioPort { port: u16 },
     #[serde(rename_all = "camelCase")]
     Error { message: String },
     /// 子进程即将退出(收到 Quit 或 stdin EOF)。

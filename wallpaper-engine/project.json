@@ -1,0 +1,35 @@
+{
+  "file": "index.html",
+  "title": "Aria Control",
+  "type": "web",
+  "preview": "preview.png",
+  "general": {
+    "properties": {
+      "port": {
+        "index": 0,
+        "order": 100,
+        "text": "Aria 控制端口",
+        "type": "textinput",
+        "value": "19720"
+      },
+      "volume": {
+        "index": 1,
+        "order": 101,
+        "text": "音量",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "value": 100,
+        "editable": true
+      },
+      "fallback_image": {
+        "index": 2,
+        "order": 102,
+        "text": "离线壁纸",
+        "type": "file",
+        "fileType": "image",
+        "value": ""
+      }
+    }
+  }
+}

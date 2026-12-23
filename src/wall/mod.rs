@@ -4,8 +4,8 @@
 //! 光标 + 判定动画 + HUD + storyboard + 背景,全部 wgpu)渲到附加在桌面
 //! WorkerW 上的 winit 窗口;stdout 按行回 [`Event`],日志走 stderr。
 //!
-//! 画面比例:场景内部按 16:9 渲染(尺寸贴合桌面、长边封顶 2560),
-//! `SurfaceRenderer` 的 blit 自动把 16:9 内容 letterbox 到任意桌面比例
+//! 画面比例:场景内部保留目标显示器原始宽高比(不强制 16:9,长边封顶 2560,
+//! 可用 `ARIA_SCENE_MAX` 覆盖),`SurfaceRenderer` 的 blit 自动适配任意桌面比例
 //! (2K 16:9 屏正好 1:1 铺满)。音频(rodio)的播放位置是主时钟,
 //! 暂停/seek/倍速画面与声音天然同步;stdin EOF 即退出信号。
 
@@ -148,7 +148,7 @@ fn letterbox_viewport(
     (cw >= 1.0 && ch >= 1.0).then_some((x0, y0, cw, ch))
 }
 
-/// 多屏拷贝渲染器:每帧仅渲染一次 16:9 场景(含故事板/视频),再在同一个
+/// 多屏拷贝渲染器:每帧仅渲染一次场景(保留最大屏原宽高比,长边封顶 2560,含故事板/视频),再在同一个
 /// 虚拟桌面交换链的 RenderPass 里按每个显示器的客户区矩形独立 letterbox blit。
 /// 单 HWND + 单 SwapChain,避免多 SwapChain VSync 双重阻塞和 z 序竞争。
 struct DuplicateSurfaceRenderer {
@@ -458,7 +458,9 @@ impl DuplicateSurfaceRenderer {
 /// - `Duplicate`:单次场景渲染 → 多显示器同时各自 letterbox 输出(拷贝模式);
 /// - `Shm`:Linux KDE 壁纸插件模式 —— 场景离屏渲染,帧写进共享内存,
 ///   由 plasmashell 桌面 containment 里的 QML 控件显示(图标在它上面,
-///   不会被盖住)。
+///   不会被盖住);
+/// - `Stream`:本地 WebSocket 中继推流模式 —— 场景离屏渲染并转 NV12/BGRA8,
+///   供 Wallpaper Engine Web 壁纸消费(不建桌面窗口,零 Z 序冲突)。
 enum Sink {
     Window(SurfaceRenderer),
     Duplicate(DuplicateSurfaceRenderer),
@@ -496,8 +498,14 @@ impl Sink {
         }
     }
 
-    fn is_duplicate(&self) -> bool {
-        matches!(self, Sink::Duplicate(_))
+    fn matches_target(&self, target: &Target) -> bool {
+        match (self, target) {
+            (Sink::Window(_), Target::Window { .. }) => true,
+            (Sink::Duplicate(_), Target::Duplicate { .. }) => true,
+            #[cfg(target_os = "linux")]
+            (Sink::Shm(_), Target::Shm) => true,
+            _ => false,
+        }
     }
 
     fn set_viewports(&mut self, monitors: Vec<(i32, i32, u32, u32)>) {
@@ -586,7 +594,7 @@ impl Sink {
     }
 }
 
-/// 渲染目标:窗口原始句柄(单屏/跨屏或拷贝多屏),或 KDE 共享内存。
+/// 渲染目标:窗口原始句柄(单屏/跨屏或拷贝多屏)或 KDE 共享内存。
 enum Target {
     Window {
         raw_display: raw_window_handle::RawDisplayHandle,
@@ -599,6 +607,30 @@ enum Target {
     },
     #[cfg(target_os = "linux")]
     Shm,
+}
+
+/// 跨平台输出形态(Window / KdeShm)。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Window,
+    #[cfg(target_os = "linux")]
+    KdeShm,
+}
+
+impl OutputMode {
+    fn from_env() -> OutputMode {
+        #[cfg(target_os = "linux")]
+        {
+            let mode = std::env::var("ARIA_OUTPUT")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if mode == "kde" {
+                return OutputMode::KdeShm;
+            }
+        }
+        OutputMode::Window
+    }
 }
 
 /// 渲染模式(设置 render_mode 的运行期形态)。
@@ -683,6 +715,10 @@ fn parse_preview_from(args: &[String]) -> Option<(u32, u32)> {
 }
 
 pub fn main() -> i32 {
+    run_wall(OutputMode::from_env())
+}
+
+fn run_wall(output_mode: OutputMode) -> i32 {
     // 探测程序能铺满桌面的前提:物理像素,以及 DX12。父进程 spawn 时会设
     // WGPU_BACKEND;直接 --wallpaper 启动时这里补上,避免落到 Vulkan。
     win::enable_per_monitor_dpi();
@@ -691,14 +727,6 @@ pub fn main() -> i32 {
         unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
     }
 
-    // 输出方式:Linux 上父进程按"KDE Plasma 壁纸插件可用"与否传
-    // ARIA_OUTPUT=kde;其余情况都是窗口直渲(Win32 桌面层 / 调试窗口)。
-    let kde_output = std::env::var("ARIA_OUTPUT").map(|v| v == "kde").unwrap_or(false);
-    #[cfg(not(target_os = "linux"))]
-    let kde_output = {
-        let _ = kde_output;
-        false
-    };
     let _ = crate::logging::init();
     let preview = parse_preview_args();
     if let Some((w, h)) = preview {
@@ -716,7 +744,6 @@ pub fn main() -> i32 {
     let proxy = event_loop.create_proxy();
     let cmd_inbox = Arc::new(Mutex::new(Vec::<Command>::new()));
     let cancel_gen = Arc::new(AtomicU64::new(0));
-    spawn_stdin_reader(proxy.clone(), cmd_inbox.clone(), cancel_gen.clone());
 
     // 清理上次会话残留的预处理临时文件(崩溃/断电未及删除的)
     if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
@@ -727,15 +754,20 @@ pub fn main() -> i32 {
             }
         }
     }
-    let out = Arc::new(Out(Mutex::new(BufWriter::new(std::io::stdout()))));
+
+    let out = Arc::new(Out::stdout());
+    spawn_stdin_reader(proxy.clone(), cmd_inbox.clone(), cancel_gen.clone());
+
     // 启动设备:宿主经 ARIA_AUDIO_DEVICE 传入用户设置。首次开流也走
     // 异步构建(渲染线程零 WASAPI 阻塞):结果经 UserEvent::AudioBuilt
-    // 回投事件循环后接管播放。
+    // 回投事件循环后接管播放。WE 联动模式下不打开本机声卡。
     let audio_device = std::env::var("ARIA_AUDIO_DEVICE")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut app = WallApp::new(out, proxy, audio_device, preview, kde_output, cmd_inbox, cancel_gen);
-    app.rebuild_audio();
+    let mut app = WallApp::new(out, proxy, audio_device, preview, output_mode, cmd_inbox, cancel_gen);
+    if !app.we_enabled {
+        app.rebuild_audio();
+    }
     // 设备热拔插事件(kira → wasapi-rs → WASAPI):插回/默认切换即时
     // 响应;订阅失败时内部的轮询探测兜底仍在
     {
@@ -753,15 +785,21 @@ pub fn main() -> i32 {
     }
 }
 
-/// stdout 按行写 JSON 事件(多线程共享)。
-struct Out(Mutex<BufWriter<std::io::Stdout>>);
+/// JSON 事件输出通道（写 stdout）。
+struct Out(Mutex<Option<BufWriter<Box<dyn Write + Send>>>>);
 
 impl Out {
+    fn stdout() -> Self {
+        Self(Mutex::new(Some(BufWriter::new(Box::new(std::io::stdout())))))
+    }
+
     fn send(&self, ev: &Event) {
-        if let Ok(mut w) = self.0.lock() {
+        if let Ok(mut guard) = self.0.lock() {
+            let Some(w) = guard.as_mut() else { return };
             if let Ok(s) = serde_json::to_string(ev) {
-                let _ = writeln!(w, "{s}");
-                let _ = w.flush();
+                if writeln!(w, "{s}").is_err() || w.flush().is_err() {
+                    *guard = None;
+                }
             }
         }
     }
@@ -859,6 +897,36 @@ struct PreparedLoad {
     render_cpu: Option<RenderCpuPrep>,
 }
 
+fn push_command_line(
+    proxy: &EventLoopProxy<UserEvent>,
+    inbox: &Arc<Mutex<Vec<Command>>>,
+    cancel_gen: &Arc<AtomicU64>,
+    line: &str,
+) -> bool {
+    let line = line.trim();
+    if line.is_empty() {
+        return true;
+    }
+    match serde_json::from_str::<Command>(line) {
+        Ok(cmd) => {
+            let bump = matches!(cmd, Command::Load { .. } | Command::Unload | Command::Quit);
+            {
+                let mut guard = inbox.lock().unwrap();
+                guard.push(cmd);
+                if bump {
+                    // 读入瞬间立即递增取消代号,正在后台解析/预热的旧 Load 秒停
+                    cancel_gen.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            proxy.send_event(UserEvent::CmdPending).is_ok()
+        }
+        Err(e) => {
+            log::warn!("无法解析命令: {e}");
+            true
+        }
+    }
+}
+
 fn spawn_stdin_reader(
     proxy: EventLoopProxy<UserEvent>,
     inbox: Arc<Mutex<Vec<Command>>>,
@@ -868,26 +936,8 @@ fn spawn_stdin_reader(
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Command>(line) {
-                Ok(cmd) => {
-                    let bump = matches!(cmd, Command::Load { .. } | Command::Unload | Command::Quit);
-                    {
-                        let mut guard = inbox.lock().unwrap();
-                        guard.push(cmd);
-                        if bump {
-                            // 读入瞬间立即递增取消代号,正在后台解析/预热的旧 Load 秒停
-                            cancel_gen.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    if proxy.send_event(UserEvent::CmdPending).is_err() {
-                        return;
-                    }
-                }
-                Err(e) => log::warn!("无法解析命令: {e}"),
+            if !push_command_line(&proxy, &inbox, &cancel_gen, &line) {
+                return;
             }
         }
         // EOF:父进程退出或关闭了管道
@@ -1280,17 +1330,28 @@ mod clock_tests {
     }
 }
 
-/// 16:9 场景内部分辨率:贴合桌面(不超出),长边封顶 2560(4K 桌面降载;
-/// 2K 16:9 屏正好原生)。blit 再 letterbox 到任意桌面比例。
-fn scene_size(desk_w: u32, desk_h: u32) -> (u32, u32) {
-    let cap = scene_max_long();
-    let mut h = desk_h.min(desk_w * 9 / 16).max(1);
-    let mut w = h * 16 / 9;
-    if w > cap {
-        w = cap;
-        h = w * 9 / 16;
+/// 场景内部分辨率:保留目标显示器原始宽高比(不强制 16:9),长边封顶 `cap`
+/// (且不超过推流协议头 `u16` 上限),最终向下偶数对齐(NV12 / 故事板槽位要求)。
+fn scene_size_with_cap(desk_w: u32, desk_h: u32, cap: u32) -> (u32, u32) {
+    let mut w = desk_w.max(2);
+    let mut h = desk_h.max(2);
+    let cap = cap.clamp(2, (u16::MAX as u32) & !1);
+    if w.max(h) > cap {
+        if w >= h {
+            h = ((h as u64 * cap as u64 + (w as u64 / 2)) / w as u64) as u32;
+            w = cap;
+        } else {
+            w = ((w as u64 * cap as u64 + (h as u64 / 2)) / h as u64) as u32;
+            h = cap;
+        }
     }
-    (w & !1, h & !1)
+    ((w & !1).max(2), (h & !1).max(2))
+}
+
+/// 场景内部分辨率:贴合目标显示器原宽高比,长边封顶 `SCENE_MAX_LONG`
+/// (默认 2560,可用 `ARIA_SCENE_MAX` 覆盖),所有输出模式统一使用此规则。
+fn scene_size(desk_w: u32, desk_h: u32) -> (u32, u32) {
+    scene_size_with_cap(desk_w, desk_h, scene_max_long())
 }
 
 struct WallApp {
@@ -1453,6 +1514,9 @@ struct WallApp {
     /// 新窗口创建时更新)。
     #[cfg(windows)]
     wall_hwnd: Option<windows::Win32::Foundation::HWND>,
+    /// Wallpaper Engine 共存双层宿主容器（WE 模式下包裹 winit DX12 子窗口）。
+    #[cfg(windows)]
+    we_container: Option<win::WeHostContainer>,
     /// 当前曲目的谱面来源(渲染会话重建用;暂停恢复零重读)。
     source: Option<MapSource>,
     /// 帧率上限(0 = 跟随屏幕刷新率,不节流)。
@@ -1487,9 +1551,26 @@ struct WallApp {
     /// 调试窗口模式(设置项/挂接失败兜底):与 preview_size 同形态
     /// (常规带边框窗口,不挂桌面)。--preview 参数优先且运行期不可关。
     debug_window: bool,
-    /// Linux KDE 壁纸插件模式:不建窗口,离屏渲染 + 共享内存发布,
-    /// 画面由 plasmashell 的壁纸 item 显示(桌面图标不会被盖住)。
-    kde_output: bool,
+    /// 跨平台输出模式(Window / KdeShm)。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    output_mode: OutputMode,
+    /// Wallpaper Engine 控制信标联动开关（由主进程 SetWeControl 下发）。
+    we_enabled: bool,
+    /// WE 当前是否启用了 Aria 控制壁纸。
+    we_active: bool,
+    /// WE 是否触发了暂停（全屏/遮挡/托盘暂停）。
+    we_paused: bool,
+    /// WE 音频端采样率。
+    we_sample_rate: u32,
+    /// WE 音频输出延迟（ms），用于画面渲染时间轴补偿。
+    we_audio_delay_ms: f32,
+    /// 外部暂停状态（独立于 user_paused 与 fs_paused）。
+    ext_paused: bool,
+    /// WE 音频代理动态端口服务。
+    we_audio_server: Option<Arc<crate::audio::WeAudioServer>>,
+    /// Windows 高精度定时器守卫（WE 音频代理 10ms 步进用）。
+    #[cfg(windows)]
+    high_res_timer: Option<win::HighResTimer>,
     /// 上一帧耗时告警的节流时间。
     stall_log_at: Instant,
     /// 目标屏刷新率(Hz;创建窗口/会话时探一次,帧调度只读这个值)。
@@ -1517,10 +1598,15 @@ impl WallApp {
         proxy: EventLoopProxy<UserEvent>,
         audio_device: Option<String>,
         preview: Option<(u32, u32)>,
-        kde_output: bool,
+        output_mode: OutputMode,
         cmd_inbox: Arc<Mutex<Vec<Command>>>,
         cancel_gen: Arc<AtomicU64>,
     ) -> WallApp {
+        let we_boot = std::env::var("ARIA_WE_BRIDGE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        #[cfg(windows)]
+        win::set_we_compat_mode(we_boot);
         WallApp {
             out,
             proxy,
@@ -1617,6 +1703,8 @@ impl WallApp {
             covered_at: Instant::now(),
             #[cfg(windows)]
             wall_hwnd: None,
+            #[cfg(windows)]
+            we_container: None,
             source: None,
             clock: Clock { t: 0.0, playing: false, speed: 1.0, wall_t: 0.0, wall_at: None, seek_target: None, jumped: false },
             looping: true,
@@ -1625,13 +1713,168 @@ impl WallApp {
             status_at: Instant::now(),
             preview_size: preview,
             debug_window: false,
-            kde_output: kde_output,
+            output_mode,
+            we_enabled: we_boot,
+            we_active: false,
+            we_paused: false,
+            we_sample_rate: crate::we_bridge::DEFAULT_SAMPLE_RATE,
+            we_audio_delay_ms: 0.0,
+            ext_paused: false,
+            we_audio_server: None,
+            #[cfg(windows)]
+            high_res_timer: None,
             stall_log_at: Instant::now(),
             refresh_hz: 60,
             load_seq: 0,
             cmd_inbox,
             cancel_gen,
             atlas_limit: 0,
+        }
+    }
+
+    fn we_should_pause(&self) -> bool {
+        self.we_enabled && (!self.we_active || self.we_paused)
+    }
+
+    fn is_kde_output(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            return matches!(self.output_mode, OutputMode::KdeShm) && !self.window_is_debug();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn is_headless_output(&self) -> bool {
+        self.is_kde_output()
+    }
+
+    /// 切换或更新 Wallpaper Engine 控制信标门控与音频代理状态。
+    fn apply_we_control(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        enabled: bool,
+        active: bool,
+        paused: bool,
+        sample_rate: u32,
+    ) {
+        let sr = if (8000..=192_000).contains(&sample_rate) {
+            sample_rate
+        } else if self.we_sample_rate >= 8000 {
+            self.we_sample_rate
+        } else {
+            crate::we_bridge::DEFAULT_SAMPLE_RATE
+        };
+        let was_enabled = self.we_enabled;
+        self.we_enabled = enabled;
+        #[cfg(windows)]
+        win::set_we_compat_mode(enabled);
+
+        if !enabled {
+            if was_enabled {
+                log::info!("[we-bridge] 关闭 WE 联动，恢复独立原生模式");
+                if let Some(srv) = self.we_audio_server.take() {
+                    srv.stop();
+                }
+                self.out.send(&Event::WeAudioPort { port: 0 });
+                #[cfg(windows)]
+                {
+                    self.high_res_timer = None;
+                }
+                self.we_active = false;
+                self.we_paused = false;
+                self.we_audio_delay_ms = 0.0;
+                // 恢复本地 cpal 声卡
+                self.audio_build_seq = self.audio_build_seq.wrapping_add(1);
+                self.audio_building = false;
+                self.rebuild_audio();
+                if self.ext_paused {
+                    self.ext_paused = false;
+                    self.cover_resume_playback(event_loop);
+                } else {
+                    self.sync_render(event_loop);
+                }
+            }
+            return;
+        }
+
+        // 确保 WE 音频代理服务与 Bridge AudioOut 已就绪
+        if self.we_audio_server.is_none() {
+            match crate::audio::WeAudioServer::start(sr) {
+                Ok(srv) => {
+                    let port = srv.port();
+                    self.we_audio_server = Some(srv);
+                    #[cfg(windows)]
+                    {
+                        self.high_res_timer = win::HighResTimer::new(1);
+                    }
+                    self.out.send(&Event::WeAudioPort { port });
+                }
+                Err(e) => {
+                    log::error!("[we-bridge] 启动 WE 音频代理失败: {e}");
+                    self.out.send(&Event::Error { message: e });
+                }
+            }
+        }
+        if let Some(srv) = self.we_audio_server.clone() {
+            let need_bridge_audio = self.audio.as_ref().is_none_or(|a| !a.is_bridge());
+            if need_bridge_audio {
+                // 取消任何在途的 cpal 异步构建
+                self.audio_build_seq = self.audio_build_seq.wrapping_add(1);
+                self.audio_building = false;
+                if let Some(mut out) = crate::audio::AudioOut::new_bridge(sr, srv) {
+                    out.set_master(self.vol_master);
+                    out.set_volume(self.vol_bgm);
+                    out.set_hits_volume(self.vol_hits);
+                    let old = self.audio.take();
+                    self.audio = Some(out);
+                    if let Some(o) = old {
+                        std::thread::spawn(move || drop(o));
+                    }
+                    self.resume_audio_tail();
+                }
+            } else if sr != self.we_sample_rate {
+                if let Some(out) = &self.audio {
+                    out.set_bridge_sample_rate(sr);
+                }
+            }
+        }
+
+        self.we_active = active;
+        self.we_paused = paused;
+        self.we_sample_rate = sr;
+
+        let want_run = active && !paused;
+        if let Some(srv) = &self.we_audio_server {
+            srv.set_push_enabled(want_run);
+        }
+
+        if !want_run {
+            // 切走 (!active) 始终拆窗停音；WE 暂停 (active && paused) 默认保留冻结帧并停重绘停音频
+            // （0% GPU），仅 autopause / fs_sleep 才拆窗露出离线备用图。
+            let drop_window = !active || self.render_mode.drops_render_on_cover();
+            if drop_window && (self.surf.is_some() || self.window.is_some()) {
+                self.drop_render_session();
+            }
+            if !self.ext_paused {
+                self.ext_paused = true;
+                self.cover_pause_playback();
+            }
+        } else {
+            let was_ext_paused = self.ext_paused;
+            self.ext_paused = false;
+            self.sync_render(event_loop);
+            if (was_ext_paused || !self.clock.playing) && !self.user_paused && self.game.is_some() {
+                if let Some(out) = &self.audio {
+                    out.reset_bridge_stream();
+                }
+                self.cover_resume_playback(event_loop);
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 
@@ -1849,17 +2092,18 @@ impl WallApp {
             render_cpu,
         } = prepared;
 
-        let pause_after = self.user_paused;
+        let pause_after = self.user_paused || self.we_should_pause();
         self.clear_old_render();
 
         let mut ready_session: Option<RenderSession> = None;
         if self.render_desired() {
             let result: Result<GpuFinalize, String> = (|| {
+                self.ensure_window_for_load(event_loop)?;
+                let want_scene = self.desired_scene_size();
                 let cpu = match render_cpu {
-                    Some(c) => c,
-                    None => {
-                        self.ensure_window_for_load(event_loop)?;
-                        let (w, h) = self.desired_scene_size();
+                    Some(c) if c.scene_wh == want_scene => c,
+                    _ => {
+                        let (w, h) = want_scene;
                         let atlas_max = self.atlas_limit();
                         let mut cancelled = || {
                             self.cancel_gen.load(Ordering::Acquire) != my_gen
@@ -1881,7 +2125,6 @@ impl WallApp {
                         }
                     }
                 };
-                self.ensure_window_for_load(event_loop)?;
                 let target = self.current_render_target()?;
                 let existing_surf = self.surf.take();
                 let mut cancelled = || {
@@ -2093,6 +2336,9 @@ impl WallApp {
     /// 回投,挂载时按期望音量重放并续播。单飞 + 序号:构建中目标不变
     /// 则等待,目标变了(用户刚切设备)作废在途结果重发。
     fn rebuild_audio(&mut self) {
+        if self.we_enabled {
+            return;
+        }
         if self.audio_building && self.audio_building_for == self.audio_device {
             return;
         }
@@ -2147,7 +2393,7 @@ impl WallApp {
     /// 窗口期的多次重试)的这一刻,旧管线才下线(后台销毁,不占渲染
     /// 线程),全程旧管线持续出声,切换无缝。期望音量重放 + 续播。
     fn attach_audio(&mut self, seq: u64, mut out: Option<AudioOut>) {
-        if seq != self.audio_build_seq || !self.audio_building {
+        if self.we_enabled || seq != self.audio_build_seq || !self.audio_building {
             log::info!("[audio] 丢弃过期的音频构建结果(seq {seq})");
             std::thread::spawn(move || drop(out));
             return;
@@ -2176,6 +2422,9 @@ impl WallApp {
     /// - **指定设备**:该设备失活 → 重建(回退默认);恢复 → 重建(切回)。
     fn on_device_events(&mut self, evs: &[crate::audio::AudioDeviceEvent]) {
         use crate::audio::AudioDeviceEvent;
+        if self.we_enabled {
+            return;
+        }
         if self.audio.is_none() {
             if !self.audio_building {
                 log::info!("[audio] 设备事件:尝试(重)开音频");
@@ -2240,9 +2489,14 @@ impl WallApp {
         self.scene = None;
     }
 
-    /// 当前是否应渲染:播放器模式恒不渲染;AutoPause/FsSleep 在桌面被
-    /// 完全遮挡(迟滞确认)时拆除渲染会话。FsPause 保留会话(画面冻结)。
+    /// 当前是否应渲染:播放器模式恒不渲染;WE 联动模式切走必停,暂停按 render_mode 决定是否拆窗;
+    /// 独立模式下 AutoPause/FsSleep 在桌面被完全遮挡(迟滞确认)时拆除渲染会话。
     fn render_desired(&self) -> bool {
+        if self.we_enabled {
+            return !self.render_mode.pure()
+                && self.we_active
+                && !(self.we_paused && self.render_mode.drops_render_on_cover());
+        }
         !self.render_mode.pure() && !(self.render_mode.drops_render_on_cover() && self.covered)
     }
 
@@ -2337,7 +2591,10 @@ impl WallApp {
         self.scene = None;
         self.window = None;
         #[cfg(windows)]
-        if let Some(host) = self.host.take() {
+        if let Some(c) = self.we_container.take() {
+            win::destroy_we_container(c.container, c.shell_parent);
+            self.host = None;
+        } else if let Some(host) = self.host.take() {
             win::refresh_parent(host.parent);
         }
         #[cfg(not(windows))]
@@ -2350,12 +2607,16 @@ impl WallApp {
         // GPU 会话拆掉后堆里全是死页(图集/字体/GPU staging 的高水位残留),
         // 修剪工作集把 RAM 还给系统(实测 266MB → 个位数 MB)
         win::trim_working_set();
+        self.send_status();
     }
 
     /// 同步重建渲染会话(暂停/纯净恢复路径):复用保留的谱面来源,
     /// 零文件重读;音频/时钟全程不动,构建期间画面保持清屏。
     /// 失败保持无渲染态(音频继续)。
     fn rebuild_render(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.render_desired() {
+            return;
+        }
         let Some(game) = self.game.clone() else { return };
         let Some(mut skin) = self.skin.take() else { return };
         // 会话重建(遮挡恢复等):按当前播放头预热视频管道,恢复后画面
@@ -2377,6 +2638,7 @@ impl WallApp {
             Err(e) => {
                 if !e.is_empty() {
                     log::warn!("[render] 会话重建失败(渲染保持停用,音频继续): {e}");
+                    self.out.send(&Event::Error { message: e });
                 }
             }
         }
@@ -2384,17 +2646,20 @@ impl WallApp {
     }
 
     fn ensure_window_for_load(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        let need_window = if self.kde_output && !self.window_is_debug() {
+        if !self.render_desired() {
+            return Err(String::new());
+        }
+        let need_window = if self.is_kde_output() {
             self.host.is_none()
         } else {
             self.window.is_none()
         };
-        #[cfg(not(target_os = "linux"))]
-        let need_window = self.window.is_none();
         if need_window {
-            if self.create_window(event_loop).is_err() {
-                return Err(String::new()); // 错误事件已在 create_window 内上报
+            if let Err(e) = self.create_window(event_loop) {
+                if !e.is_empty() {
+                    log::error!("[window] {e}");
+                }
+                return Err(e);
             }
         } else {
             // 复用已有窗口时也要把窗口挪到最新的目标显示器并同步 self.desk,
@@ -2408,11 +2673,14 @@ impl WallApp {
                 let want_dup = self.wants_duplicate_sink();
                 let want_scene = self.desired_scene_size();
                 if self.surf.as_ref().is_some_and(|s| {
-                    s.is_duplicate() != want_dup || s.scene_size() != want_scene
+                    matches!(s, Sink::Duplicate(_)) != want_dup || s.scene_size() != want_scene
                 }) {
                     self.drop_render_session();
-                    if self.create_window(event_loop).is_err() {
-                        return Err(String::new());
+                    if let Err(e) = self.create_window(event_loop) {
+                        if !e.is_empty() {
+                            log::error!("[window] {e}");
+                        }
+                        return Err(e);
                     }
                 }
             }
@@ -2422,7 +2690,7 @@ impl WallApp {
 
     fn current_render_target(&self) -> Result<Target, String> {
         #[cfg(target_os = "linux")]
-        if self.kde_output && !self.window_is_debug() {
+        if self.is_kde_output() {
             return Ok(Target::Shm);
         }
         let (raw_display, raw_window) = self.raw_handles()?;
@@ -2503,6 +2771,7 @@ impl WallApp {
         self.fonts = Some(session.fonts);
         self.scene = Some(session.scene);
         self.scene_size = session.scene_size;
+        self.send_status();
     }
 
     /// 当前是否为调试窗口形态(--preview 或调试设置/兜底):不挂桌面层,
@@ -2552,8 +2821,8 @@ impl WallApp {
         win::resolve_monitor_bounds(self.monitor_device.as_deref(), self.monitor)
     }
 
-    /// 当前模式对应的内部场景渲染分辨率:拷贝模式取各在线显示器 scene_size 的最大者,
-    /// 保证最高分辨率屏原生清晰、低分辨率屏平滑下采样。
+    /// 当前模式对应的内部场景渲染分辨率:保留目标显示器原宽高比,长边封顶 2560;
+    /// 拷贝模式取各在线显示器 scene_size 的最大者,保证最高分辨率屏原生清晰。
     fn desired_scene_size(&self) -> (u32, u32) {
         #[cfg(windows)]
         if self.wants_duplicate_sink() {
@@ -2602,7 +2871,7 @@ impl WallApp {
             let sink_kind_changed = self
                 .surf
                 .as_ref()
-                .is_some_and(|s| s.is_duplicate() != want_dup);
+                .is_some_and(|s| matches!(s, Sink::Duplicate(_)) != want_dup);
             let scene_changed = self
                 .surf
                 .as_ref()
@@ -2631,7 +2900,16 @@ impl WallApp {
                         "[monitor] 调整壁纸窗口: current={current:?} → target=({px},{py},{dw}×{dh}) device={:?}",
                         self.monitor_device
                     );
-                    let (nw, nh) = win::fill_parent(host.child, host.parent, target_bounds);
+                    let (nw, nh) = if let (Some(mut c), Some(win_arc)) = (self.we_container, &self.window) {
+                        let child_hwnd = win::window_hwnd(win_arc).unwrap_or_default();
+                        let sz = win::fill_we_container(c.container, child_hwnd, c.shell_parent, target_bounds);
+                        c.width = sz.0.max(1);
+                        c.height = sz.1.max(1);
+                        self.we_container = Some(c);
+                        sz
+                    } else {
+                        win::fill_parent(host.child, host.parent, target_bounds)
+                    };
                     host.width = nw.max(1);
                     host.height = nh.max(1);
                     self.host = Some(host);
@@ -2649,7 +2927,7 @@ impl WallApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if self.kde_output {
+        if self.is_kde_output() {
             let target_bounds = self.resolved_monitor_bounds();
             let host = win::host_of(target_bounds);
             self.refresh_hz = win::refresh_hz(target_bounds).max(1);
@@ -2681,7 +2959,7 @@ impl WallApp {
         let target_bounds = self.resolved_monitor_bounds();
         // ---- Linux KDE 壁纸插件形态:不建窗口,离屏渲染 + 共享内存发布 ----
         #[cfg(target_os = "linux")]
-        if self.kde_output && !self.window_is_debug() {
+        if self.is_kde_output() {
             let host = win::host_of(target_bounds);
             self.host = Some(host);
             self.window = None;
@@ -2714,6 +2992,66 @@ impl WallApp {
 
         #[cfg(windows)]
         if !self.window_is_debug() {
+            // ---- WE 共存双层容器形态:WorkerW[0] AriaWeHost(ex=0x82800A0) -> winit DX12 子窗口 ----
+            if self.we_enabled {
+                match win::create_we_host_container(target_bounds) {
+                    Ok(c) => {
+                        let mut attrs = WindowAttributes::default()
+                            .with_title("aria wallpaper")
+                            .with_decorations(false)
+                            .with_resizable(false)
+                            .with_visible(true)
+                            .with_inner_size(PhysicalSize::new(c.width, c.height))
+                            .with_no_redirection_bitmap(true);
+                        if let Some(parent) = win::hwnd_raw(c.container) {
+                            attrs = unsafe { attrs.with_parent_window(Some(parent)) };
+                        }
+                        match event_loop.create_window(attrs) {
+                            Ok(window) => {
+                                let window = Arc::new(window);
+                                let hwnd = win::window_hwnd(&window).map_err(|e| format!("{e}"))?;
+                                win::seal_we_child(hwnd, c.container, c.width, c.height);
+                                self.we_container = Some(c);
+                                self.host = Some(win::WallpaperHost {
+                                    parent: c.shell_parent,
+                                    child: c.container,
+                                    width: c.width,
+                                    height: c.height,
+                                });
+                                self.window = Some(window);
+                                self.wall_hwnd = Some(c.container);
+                                self.desk = (c.width, c.height);
+                                self.refresh_hz =
+                                    win::monitor_refresh_hz_for(self.monitor_device.as_deref()).max(1);
+                                log::info!(
+                                    "[attach] WE 双层壁纸窗口就绪: {}×{} {}Hz container={:?} child={:?}",
+                                    self.desk.0,
+                                    self.desk.1,
+                                    self.refresh_hz,
+                                    c.container.0,
+                                    hwnd.0
+                                );
+                                self.out.send(&Event::Ready {
+                                    width: self.desk.0,
+                                    height: self.desk.1,
+                                    refresh_hz: self.refresh_hz,
+                                });
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                log::warn!("[attach] 创建 WE 子窗口失败，回退常规挂接: {e}");
+                                win::destroy_we_container(c.container, c.shell_parent);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("[attach] 创建 WE 双层容器失败，回退常规挂接: {e}");
+                        if win::is_low_integrity() {
+                            return Err("当前进程处于低完整性级别(Low Integrity)，Windows 禁止附加到桌面层，请将 aria.exe 移出受限目录后运行".into());
+                        }
+                    }
+                }
+            }
             // ---- 壁纸形态:隐藏无装饰窗口 → 挂桌面 ----
             let (init_w, init_h) = target_bounds
                 .map(|(_, _, w, h)| (w.max(1), h.max(1)))
@@ -2729,9 +3067,13 @@ impl WallApp {
             if let Some(parent) = win::progman_raw_parent() {
                 attrs = unsafe { attrs.with_parent_window(Some(parent)) };
             }
-            let window = event_loop
-                .create_window(attrs)
-                .map_err(|e| format!("创建壁纸窗口失败: {e}"))?;
+            let window = event_loop.create_window(attrs).map_err(|e| {
+                if win::is_low_integrity() {
+                    "当前进程处于低完整性级别(Low Integrity)，Windows 禁止附加到桌面层，请将 aria.exe 移出受限目录后运行".to_string()
+                } else {
+                    format!("创建壁纸窗口失败: {e}")
+                }
+            })?;
             let window = Arc::new(window);
             let hwnd = win::window_hwnd(&window).map_err(|e| format!("{e}"))?;
             let host = win::attach(hwnd, target_bounds);
@@ -2827,22 +3169,27 @@ impl WallApp {
         if let Some(mut surf) = self.surf.take() {
             surf.detach_surface();
         }
+        self.window = None;
+        #[cfg(windows)]
+        if let Some(c) = self.we_container.take() {
+            win::destroy_we_container(c.container, c.shell_parent);
+            self.host = None;
+        } else if let Some(host) = self.host.take() {
+            win::refresh_parent(host.parent);
+            if !self.we_enabled {
+                win::refresh_desktop();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.host = None;
+        }
         self.scene = None;
         self.game = None;
         self.atlas = None;
         self.fonts = None;
         self.skin = None;
         self.source = None;
-        self.window = None;
-        #[cfg(windows)]
-        if let Some(host) = self.host.take() {
-            win::refresh_parent(host.parent);
-            win::refresh_desktop();
-        }
-        #[cfg(not(windows))]
-        {
-            self.host = None;
-        }
         self.audio_path = None;
         self.hs_events = Vec::new();
         self.hs_sounds = HashMap::new();
@@ -3244,7 +3591,12 @@ impl WallApp {
         let Some(fonts) = &self.fonts else { return };
         let Some(skin) = &self.skin else { return };
 
-        let t = self.clock.t as f64;
+        // WE 音频代理模式下扣除客户端上报的输出延迟，保持音画同轴。
+        let t = if self.we_enabled && self.audio.as_ref().is_some_and(AudioOut::is_bridge) {
+            (self.clock.t - self.we_audio_delay_ms).max(0.0) as f64
+        } else {
+            self.clock.t as f64
+        };
         let snap = game::snapshot_at(game_data, t);
         self.list.clear();
         let assets = Assets {
@@ -3286,6 +3638,7 @@ impl WallApp {
             user_speed: self.user_speed,
             looping: self.looping,
             fps: self.measured_fps,
+            rendering: self.surf.is_some(),
         });
     }
 
@@ -4159,9 +4512,8 @@ fn finalize_render_gpu(
         sb_slot,
     } = cpu;
 
-    let want_dup = matches!(target, Target::Duplicate { .. });
     let surf = match existing_surf {
-        Some(mut surf) if surf.scene_size() == (w, h) && surf.is_duplicate() == want_dup => {
+        Some(mut surf) if surf.scene_size() == (w, h) && surf.matches_target(&target) => {
             log::info!("[load] 复用渲染设备,只换图集");
             if let Target::Duplicate { monitors, .. } = target {
                 surf.set_viewports(monitors);
@@ -4459,7 +4811,7 @@ impl WallApp {
             }
             Command::Resume => {
                 self.user_paused = false;
-                if self.game.is_some() {
+                if self.game.is_some() && !self.we_should_pause() {
                     self.clock.playing = true;
                     self.clock.wall_at = None;
                     let fade = self.fade_in_ms();
@@ -4716,6 +5068,19 @@ impl WallApp {
                     _ => None,
                 };
             }
+            Command::SetWeControl {
+                enabled,
+                active,
+                paused,
+                sample_rate,
+            } => {
+                self.apply_we_control(event_loop, enabled, active, paused, sample_rate);
+            }
+            Command::SetWeAudioDelay { ms } => {
+                if ms.is_finite() {
+                    self.we_audio_delay_ms = ms.clamp(0.0, 250.0);
+                }
+            }
             Command::SetCursor { on } => {
                 self.cursor_on = on;
                 if let Some(scene) = &mut self.scene {
@@ -4850,7 +5215,7 @@ impl WallApp {
                 if self.preview_size.is_none() && on != self.debug_window {
                     self.debug_window = on;
                     log::info!("[window] 调试窗口模式: {on},重建窗口");
-                    if self.window.is_some() || self.kde_output {
+                    if self.window.is_some() || self.is_headless_output() {
                         // 拆会话 + 销毁窗口,立即按新形态重走加载(挂桌面
                         // 或开调试窗口)。Destroyed 事件随后到达:两个方向
                         // 都不会重复 Reload —— 开启方向 helper 为真直接跳过;
@@ -4863,6 +5228,9 @@ impl WallApp {
             Command::Quit => {
                 self.load_seq = self.load_seq.wrapping_add(1);
                 self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+                if let Some(srv) = self.we_audio_server.take() {
+                    srv.stop();
+                }
                 self.drop_stretch();
                 self.out.send(&Event::Exited);
                 event_loop.exit();
@@ -4879,6 +5247,9 @@ impl WallApp {
     /// 推进一拍播放并渲染一帧(窗口 RedrawRequested 与 KDE 共享内存
     /// 发布路径共用的帧体)。
     fn on_redraw(&mut self) {
+        if self.game.is_none() {
+            return;
+        }
         self.step_playback();
         self.render_frame();
         self.frame_count += 1;
@@ -4895,9 +5266,7 @@ impl WallApp {
 }
 
 impl ApplicationHandler<UserEvent> for WallApp {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
-        // 壁纸窗口按需在 Load/Reload 时创建,这里无事可做
-    }
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, ev: UserEvent) {
         match ev {
@@ -4959,7 +5328,7 @@ impl ApplicationHandler<UserEvent> for WallApp {
                 }
             }
             WindowEvent::CloseRequested => {
-                // 调试窗口:关闭即退出渲染子进程;壁纸窗口不接受用户关闭
+                // 调试窗口:关闭即退出渲染进程;桌面挂接窗口不接受用户关闭
                 if self.window_is_debug() {
                     self.drop_stretch();
                     self.out.send(&Event::Exited);
@@ -4967,7 +5336,7 @@ impl ApplicationHandler<UserEvent> for WallApp {
                 }
             }
             WindowEvent::Destroyed => {
-                // 调试窗口只在退出时销毁,不算"被外部干掉"(explorer 重启)
+                // 调试窗口只在退出时销毁;桌面挂接窗口被外部销毁视为 explorer 重启。
                 if !self.window_is_debug() {
                     self.on_detached();
                 }
@@ -4992,7 +5361,8 @@ impl ApplicationHandler<UserEvent> for WallApp {
             }
             // 无输出设备(audio == None 且不在构建)时定期重试:插入/
             // 启用新设备后自动恢复发声(异步构建,见 rebuild_audio)
-            if self.audio.is_none()
+            if !self.we_enabled
+                && self.audio.is_none()
                 && !self.audio_building
                 && self.audio_build_at.elapsed() >= AUDIO_PROBE
             {
@@ -5001,17 +5371,20 @@ impl ApplicationHandler<UserEvent> for WallApp {
             // 尺寸与位置跟随:显示器热插拔 / 分辨率变化 / 排列变更(Win32 专属)
             #[cfg(windows)]
             if let Some(host) = self.host {
-                // raised desktop:静态壁纸 WorkerW 浮上来会盖住画面。
-                // 每秒核对一次 z 序,缺了就请 shell 再生并压回最底。
-                win::keep_workerw_under(host.child);
+                if let Some(c) = self.we_container {
+                    win::keep_we_container_on_top(c.container, c.shell_parent);
+                } else {
+                    // raised desktop:静态壁纸 WorkerW 浮上来会盖住画面。
+                    // 每秒核对一次 z 序,缺了就请 shell 再生并压回最底。
+                    win::keep_workerw_under(host.child);
+                }
                 self.apply_monitor_layout(event_loop, true);
             }
             // 遮挡检测(带迟滞:连续遮挡 1s 才触发,桌面重新可见 0.5s 即恢复)。
-            // AutoPause/FsSleep 确认遮挡后会拆窗口并把 host 清空。暂停态
-            // 必须继续用保留的 wall_hwnd 检测,退出全屏才能把画面建回来。
-            // 预览/调试窗口无桌面挂接,整块跳过。
+            // WE 联动模式下由 WE 的 setPaused 统一接管全屏/遮挡判断。
             #[cfg(windows)]
-            if !self.render_mode.pure()
+            if !self.we_enabled
+                && !self.render_mode.pure()
                 && self.render_mode != RenderMode::Always
                 && self.game.is_some()
                 && !self.window_is_debug()
@@ -5044,6 +5417,13 @@ impl ApplicationHandler<UserEvent> for WallApp {
                 }
             }
         }
+        // WE 联动停用/暂停态：音画全停，休眠等待控制指令。
+        if self.we_should_pause() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
+            return;
+        }
         // 无渲染会话(纯净模式 / 渲染暂停):事件循环自驱动
         // —— 音乐与打击音效照播(storyboard 预备再久也不停),只是不画。
         if self.game.is_some() && self.surf.is_none() {
@@ -5055,23 +5435,27 @@ impl ApplicationHandler<UserEvent> for WallApp {
             event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + PURE_TICK));
             return;
         }
-        // ---- KDE 壁纸插件:没有窗口可 request_redraw,自己按帧率节流 ----
-        #[cfg(target_os = "linux")]
-        if self.kde_output && !self.window_is_debug() {
+        // ---- 无窗口离屏输出(KDE 共享内存):自己按帧率节流 ----
+        if self.is_headless_output() {
             if self.surf.is_some() {
-                // 0 = 跟随屏幕刷新率(设置项语义),否则严格按用户设定;
+                let target_fps = if self.fps > 0 {
+                    self.fps
+                } else {
+                    self.refresh_hz.max(1)
+                };
                 // 暂停态降频到 20fps(仍可即时响应 seek/设置微调,但不再空转占 GPU)。
-                let target_fps = if self.fps == 0 { self.refresh_hz.max(1) } else { self.fps };
                 let fps = if self.clock.playing { target_fps } else { target_fps.min(20) };
                 let period = Duration::from_secs_f64(1.0 / fps as f64);
                 let now = Instant::now();
+                // 容忍 Windows WaitUntil 毫秒截断导致的 <1ms 早醒，避免多睡一拍触发丢帧。
+                const EARLY_WAKE_TOLERANCE: Duration = Duration::from_millis(1);
                 match self.frame_at {
-                    Some(last) if now < last + period => {
+                    Some(last) if now + EARLY_WAKE_TOLERANCE < last + period => {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(last + period));
                     }
                     prev => {
                         // 固定步进节拍:按 `last + period` 推进而非 `now`,避免每次唤醒
-                        // 抖动与帧耗时不断累积漂移导致与 KWin VSync 拍频微卡顿;
+                        // 抖动与帧耗时不断累积漂移;
                         // 落后超过 1 整帧时重新对齐到 `now` 防止连发追帧。
                         let anchor = match prev {
                             Some(last) if now.saturating_duration_since(last + period) <= period => {
@@ -5117,12 +5501,19 @@ impl ApplicationHandler<UserEvent> for WallApp {
             0 => w.request_redraw(),
             fps => {
                 let min_dt = Duration::from_secs_f64(1.0 / fps as f64);
+                const EARLY_WAKE_TOLERANCE: Duration = Duration::from_millis(1);
                 match self.frame_at {
-                    Some(last) if now < last + min_dt => {
+                    Some(last) if now + EARLY_WAKE_TOLERANCE < last + min_dt => {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(last + min_dt));
                     }
-                    _ => {
-                        self.frame_at = Some(now);
+                    prev => {
+                        let anchor = match prev {
+                            Some(last) if now.saturating_duration_since(last + min_dt) <= min_dt => {
+                                last + min_dt
+                            }
+                            _ => now,
+                        };
+                        self.frame_at = Some(anchor);
                         w.request_redraw();
                     }
                 }
@@ -5238,5 +5629,18 @@ mod hits_cache_tests {
             .collect();
         assert_eq!(loads, vec!["c.osu"]);
         assert_eq!(cmds.len(), 4);
+    }
+
+    #[test]
+    fn scene_size_preserves_aspect_with_long_edge_cap() {
+        assert_eq!(scene_size_with_cap(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(scene_size_with_cap(2560, 1440, 2560), (2560, 1440));
+        assert_eq!(scene_size_with_cap(2560, 1600, 2560), (2560, 1600));
+        assert_eq!(scene_size_with_cap(3440, 1440, 2560), (2560, 1072));
+        assert_eq!(scene_size_with_cap(3840, 2160, 2560), (2560, 1440));
+        assert_eq!(scene_size_with_cap(1080, 1920, 2560), (1080, 1920));
+        assert_eq!(scene_size_with_cap(2160, 3840, 2560), (1440, 2560));
+        assert_eq!(scene_size_with_cap(1921, 1081, 2560), (1920, 1080));
+        assert_eq!(scene_size_with_cap(3440, 1440, 1920), (1920, 804));
     }
 }

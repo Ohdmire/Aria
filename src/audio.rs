@@ -21,13 +21,19 @@ use kira::sound::streaming::{
 use kira::sound::{FromFileError, PlaybackState};
 use kira::{
     AudioManager, AudioManagerSettings, Decibels, Frame, Panning, PlaybackRate, Tween,
-    // cpal 经 kira re-export 借用(同一实例,选设备 API 的类型就是它),
-    // 本工程不直接依赖 cpal
-    backend::cpal::{CpalBackendSettings, cpal},
+    backend::{
+        Backend, Renderer as KiraRenderer,
+        // cpal 经 kira re-export 借用(同一实例,选设备 API 的类型就是它),
+        // 本工程不直接依赖 cpal
+        cpal::{CpalBackend, CpalBackendSettings, cpal},
+    },
 };
 use std::collections::HashMap;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use symphonia::core::audio::{
     Audio, AudioBuffer, GenericAudioBufferRef,
     conv::{FromSample, IntoSample},
@@ -328,8 +334,395 @@ fn fade_tween(ms: f64) -> Tween {
     Tween { duration: std::time::Duration::from_secs_f64(ms.max(0.0) / 1000.0), ..Tween::default() }
 }
 
+// ============================================================================
+// Wallpaper Engine AudioWorklet 音频代理后端（kira::backend::Backend）
+// ============================================================================
+
+/// 音频 PCM 二进制帧魔数。
+pub const AUDIO_FRAME_MAGIC: [u8; 4] = *b"ARAU";
+/// 音频 PCM 二进制帧头长度：`magic(4) + generation(4) + sample_rate(4)`。
+pub const AUDIO_FRAME_HEADER_SIZE: usize = 12;
+/// 默认 WE 代理音频采样率。
+const DEFAULT_BRIDGE_SR: u32 = 48_000;
+/// 全静音后继续推送的尾声时长（ms），避免尾音被提前截断。
+const SILENCE_TAIL_MS: u64 = 50;
+
+/// 构造一帧发往 WE `AudioWorklet` 的小端二进制音频包。
+pub fn encode_audio_packet(generation: u32, sample_rate: u32, interleaved_stereo: &[f32]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(AUDIO_FRAME_HEADER_SIZE + interleaved_stereo.len() * 4);
+    pkt.extend_from_slice(&AUDIO_FRAME_MAGIC);
+    pkt.extend_from_slice(&generation.to_le_bytes());
+    pkt.extend_from_slice(&sample_rate.to_le_bytes());
+    for &sample in interleaved_stereo {
+        pkt.extend_from_slice(&sample.to_le_bytes());
+    }
+    pkt
+}
+
+/// 子进程持有的动态端口 WebSocket 音频推送服务（仅给唯一的 Audio Leader 连接）。
+pub struct WeAudioServer {
+    port: u16,
+    shutdown: AtomicBool,
+    push_enabled: AtomicBool,
+    generation: AtomicU32,
+    sample_rate: AtomicU32,
+    has_client: AtomicBool,
+    tx: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+    active_sock: Mutex<Option<Arc<Mutex<TcpStream>>>>,
+}
+
+impl WeAudioServer {
+    pub fn start(initial_sample_rate: u32) -> Result<Arc<Self>, String> {
+        let sr = initial_sample_rate.clamp(8000, 192_000);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("绑定 WE 音频端口失败: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .map_err(|e| format!("获取 WE 音频端口失败: {e}"))?;
+        let _ = listener.set_nonblocking(true);
+
+        let srv = Arc::new(Self {
+            port,
+            shutdown: AtomicBool::new(false),
+            push_enabled: AtomicBool::new(false),
+            generation: AtomicU32::new(1),
+            sample_rate: AtomicU32::new(sr),
+            has_client: AtomicBool::new(false),
+            tx: Mutex::new(None),
+            active_sock: Mutex::new(None),
+        });
+
+        let accept_srv = srv.clone();
+        std::thread::Builder::new()
+            .name("aria-we-audio-accept".into())
+            .spawn(move || accept_we_audio_loop(accept_srv, listener))
+            .map_err(|e| format!("启动 WE 音频监听线程失败: {e}"))?;
+
+        log::info!("[audio-bridge] WE 音频代理服务已启动: ws://127.0.0.1:{port} sr={sr}");
+        Ok(srv)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire).clamp(8000, 192_000)
+    }
+
+    pub fn set_sample_rate(&self, sr: u32) {
+        let clamped = sr.clamp(8000, 192_000);
+        if self.sample_rate.swap(clamped, Ordering::AcqRel) != clamped {
+            self.reset_stream();
+        }
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 切歌 / seek / 恢复播放 / 采样率变更时递增代数，通知 AudioWorklet 清空环形缓冲。
+    pub fn reset_stream(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn set_push_enabled(&self, on: bool) {
+        let prev = self.push_enabled.swap(on, Ordering::AcqRel);
+        if !prev && on {
+            self.reset_stream();
+        }
+    }
+
+    pub fn should_push(&self) -> bool {
+        !self.shutdown.load(Ordering::Acquire)
+            && self.push_enabled.load(Ordering::Acquire)
+            && self.has_client.load(Ordering::Acquire)
+    }
+
+    fn try_send_packet(&self, pkt: Vec<u8>) {
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                // 非阻塞发送：通道满时宁可丢弃本帧，也绝不阻塞音频渲染线程。
+                let _ = tx.try_send(pkt);
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.shutdown.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.has_client.store(false, Ordering::Release);
+        if let Ok(mut tx) = self.tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut sock_guard) = self.active_sock.lock() {
+            if let Some(sock) = sock_guard.take() {
+                if let Ok(mut s) = sock.lock() {
+                    let _ = crate::we_bridge::ws_write_frame(&mut s, 0x8, &[]);
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }
+        }
+        log::info!("[audio-bridge] WE 音频代理服务已停止");
+    }
+}
+
+impl Drop for WeAudioServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_we_audio_loop(server: Arc<WeAudioServer>, listener: TcpListener) {
+    while !server.shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((mut stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                if let Err(e) = crate::we_bridge::ws_handshake(&mut stream) {
+                    log::debug!("[audio-bridge] 握手失败 ({peer:?}): {e}");
+                    continue;
+                }
+                let Ok(mut read_stream) = stream.try_clone() else {
+                    continue;
+                };
+                // 仅保留最新一条连接：关闭旧连接防止重复推流。
+                if let Ok(mut sock_guard) = server.active_sock.lock() {
+                    if let Some(old) = sock_guard.take() {
+                        if let Ok(mut s) = old.lock() {
+                            let _ = crate::we_bridge::ws_write_frame(&mut s, 0x8, &[]);
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
+                    }
+                }
+                let sock = Arc::new(Mutex::new(stream));
+                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+                {
+                    if let Ok(mut g) = server.active_sock.lock() {
+                        *g = Some(sock.clone());
+                    }
+                    if let Ok(mut g) = server.tx.lock() {
+                        *g = Some(tx);
+                    }
+                }
+                server.reset_stream();
+                server.has_client.store(true, Ordering::Release);
+                log::info!("[audio-bridge] WE Audio Leader 已连接: {peer:?}");
+
+                let tx_srv = server.clone();
+                let tx_sock = sock.clone();
+                let writer_thread = std::thread::Builder::new()
+                    .name("aria-we-audio-tx".into())
+                    .spawn(move || {
+                        while let Ok(pkt) = rx.recv() {
+                            if tx_srv.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let ok = tx_sock
+                                .lock()
+                                .map(|mut s| crate::we_bridge::ws_write_frame(&mut s, 0x2, &pkt).is_ok())
+                                .unwrap_or(false);
+                            if !ok {
+                                break;
+                            }
+                        }
+                    })
+                    .ok();
+
+                let rx_srv = server.clone();
+                let rx_sock = sock.clone();
+                std::thread::Builder::new()
+                    .name("aria-we-audio-rx".into())
+                    .spawn(move || {
+                        loop {
+                            if rx_srv.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match crate::we_bridge::ws_read_frame(&mut read_stream) {
+                                Ok(Some((0x8, _))) => {
+                                    if let Ok(mut s) = rx_sock.lock() {
+                                        let _ = crate::we_bridge::ws_write_frame(&mut s, 0x8, &[]);
+                                    }
+                                    break;
+                                }
+                                Ok(Some((0x9, payload))) => {
+                                    if let Ok(mut s) = rx_sock.lock() {
+                                        let _ = crate::we_bridge::ws_write_frame(&mut s, 0xA, &payload);
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        if let Ok(s) = rx_sock.lock() {
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
+                        if let Some(t) = writer_thread {
+                            let _ = t.join();
+                        }
+                        // 仅当自己仍是当前活跃连接时清理标志，避免新连接被旧连接退出误清。
+                        let is_current = rx_srv
+                            .active_sock
+                            .lock()
+                            .map(|g| g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &rx_sock)))
+                            .unwrap_or(false);
+                        if is_current {
+                            rx_srv.has_client.store(false, Ordering::Release);
+                            if let Ok(mut g) = rx_srv.tx.lock() {
+                                *g = None;
+                            }
+                            if let Ok(mut g) = rx_srv.active_sock.lock() {
+                                *g = None;
+                            }
+                            log::info!("[audio-bridge] WE Audio Leader 已断开");
+                        }
+                    })
+                    .ok();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                log::debug!("[audio-bridge] accept 异常: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// [`BridgeAudioBackend`] 初始化参数。
+#[derive(Clone)]
+pub struct BridgeAudioSettings {
+    pub sample_rate: u32,
+    pub server: Arc<WeAudioServer>,
+}
+
+/// 将 `kira` 混音输出打包为 10ms 立体声 `f32` PCM 块并推给 [`WeAudioServer`] 的自定义后端。
+pub struct BridgeAudioBackend {
+    server: Arc<WeAudioServer>,
+    sample_rate: u32,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Backend for BridgeAudioBackend {
+    type Settings = BridgeAudioSettings;
+    type Error = String;
+
+    fn setup(
+        settings: Self::Settings,
+        _internal_buffer_size: usize,
+    ) -> Result<(Self, u32), Self::Error> {
+        let sr = settings.sample_rate.clamp(8000, 192_000);
+        settings.server.set_sample_rate(sr);
+        Ok((
+            Self {
+                server: settings.server,
+                sample_rate: sr,
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: None,
+            },
+            sr,
+        ))
+    }
+
+    fn start(&mut self, mut renderer: KiraRenderer) -> Result<(), Self::Error> {
+        let server = self.server.clone();
+        let stop = self.stop.clone();
+        let mut current_sr = self.sample_rate;
+        let handle = std::thread::Builder::new()
+            .name("aria-we-audio-render".into())
+            .spawn(move || {
+                let mut chunk_frames = (current_sr as usize / 100).max(64);
+                let mut buf = vec![0.0f32; chunk_frames * 2];
+                let mut period = Duration::from_secs_f64(chunk_frames as f64 / current_sr as f64);
+                let mut next_tick = Instant::now() + period;
+                let mut last_nonzero_at: Option<Instant> = None;
+
+                while !stop.load(Ordering::Acquire) {
+                    let target_sr = server.sample_rate();
+                    if target_sr != current_sr {
+                        current_sr = target_sr;
+                        renderer.on_change_sample_rate(current_sr);
+                        chunk_frames = (current_sr as usize / 100).max(64);
+                        buf.resize(chunk_frames * 2, 0.0);
+                        period = Duration::from_secs_f64(chunk_frames as f64 / current_sr as f64);
+                        next_tick = Instant::now() + period;
+                        last_nonzero_at = None;
+                        log::info!("[audio-bridge] 渲染采样率已切换: {current_sr}Hz ({chunk_frames} 帧/包)");
+                    }
+
+                    // 无论是否推流都持续驱动 kira 渲染器，确保 pause/seek/fade 命令队列不积压。
+                    buf.fill(0.0);
+                    renderer.on_start_processing();
+                    renderer.process(&mut buf, 2);
+
+                    if server.should_push() {
+                        let now = Instant::now();
+                        let has_signal = buf.iter().any(|&s| s.abs() > 1e-6);
+                        if has_signal {
+                            last_nonzero_at = Some(now);
+                        }
+                        let in_tail = last_nonzero_at
+                            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(SILENCE_TAIL_MS));
+                        if has_signal || in_tail {
+                            let pkt = encode_audio_packet(server.generation(), current_sr, &buf);
+                            server.try_send_packet(pkt);
+                        }
+                    } else {
+                        last_nonzero_at = None;
+                    }
+
+                    let now = Instant::now();
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                        next_tick += period;
+                    } else {
+                        // 落后超过 5 拍时重新对齐时间锚点，防止突发连发追帧。
+                        if now.saturating_duration_since(next_tick) > period * 5 {
+                            next_tick = now + period;
+                        } else {
+                            next_tick += period;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("启动 WE 音频渲染线程失败: {e}"))?;
+        self.worker = Some(handle);
+        Ok(())
+    }
+}
+
+impl Drop for BridgeAudioBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum AudioBackend {
+    Cpal(AudioManager<CpalBackend>),
+    Bridge(AudioManager<BridgeAudioBackend>),
+}
+
+impl AudioBackend {
+    fn play<D: kira::sound::SoundData>(
+        &mut self,
+        data: D,
+    ) -> Result<D::Handle, kira::PlaySoundError<D::Error>> {
+        match self {
+            AudioBackend::Cpal(m) => m.play(data),
+            AudioBackend::Bridge(m) => m.play(data),
+        }
+    }
+}
+
 pub struct AudioOut {
-    manager: AudioManager,
+    manager: AudioBackend,
+    bridge_server: Option<Arc<WeAudioServer>>,
     /// 谱面 BGM(流式解码,内存占用 ≈ 小缓冲而非整曲 PCM)。
     bgm: Option<StreamingSoundHandle<FromFileError>>,
     /// 音乐时间换算:position()/seek 的文件时间 × scale = 音乐时间。
@@ -356,11 +749,12 @@ impl AudioOut {
             backend_settings: CpalBackendSettings { device, config: None },
             ..Default::default()
         };
-        match AudioManager::new(settings) {
+        match AudioManager::<CpalBackend>::new(settings) {
             Ok(manager) => {
-                log::info!("音频输出已打开 (kira)");
+                log::info!("音频输出已打开 (kira/cpal)");
                 Some(AudioOut {
-                    manager,
+                    manager: AudioBackend::Cpal(manager),
+                    bridge_server: None,
                     bgm: None,
                     timeline_scale: 1.0,
                     bgm_volume: 0.6,
@@ -373,6 +767,59 @@ impl AudioOut {
                 log::warn!("无可用音频设备,静音播放: {e:?}");
                 None
             }
+        }
+    }
+
+    /// 创建走 Wallpaper Engine AudioWorklet 代理的音频输出（不打开本机声卡）。
+    pub fn new_bridge(sample_rate: u32, server: Arc<WeAudioServer>) -> Option<AudioOut> {
+        let sr = if (8000..=192_000).contains(&sample_rate) {
+            sample_rate
+        } else {
+            DEFAULT_BRIDGE_SR
+        };
+        let settings = AudioManagerSettings {
+            capacities: Default::default(),
+            main_track_builder: Default::default(),
+            backend_settings: BridgeAudioSettings {
+                sample_rate: sr,
+                server: server.clone(),
+            },
+            internal_buffer_size: 128,
+        };
+        match AudioManager::<BridgeAudioBackend>::new(settings) {
+            Ok(manager) => {
+                log::info!("音频输出已切换至 WE AudioWorklet 代理 ({sr}Hz)");
+                Some(AudioOut {
+                    manager: AudioBackend::Bridge(manager),
+                    bridge_server: Some(server),
+                    bgm: None,
+                    timeline_scale: 1.0,
+                    bgm_volume: 0.6,
+                    hits_volume: 0.6,
+                    master: 0.6,
+                    hits_active: HashMap::new(),
+                })
+            }
+            Err(e) => {
+                log::warn!("启动 WE 音频代理后端失败: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn is_bridge(&self) -> bool {
+        matches!(self.manager, AudioBackend::Bridge(_))
+    }
+
+    pub fn set_bridge_sample_rate(&self, sr: u32) {
+        if let Some(srv) = &self.bridge_server {
+            srv.set_sample_rate(sr);
+        }
+    }
+
+    pub fn reset_bridge_stream(&self) {
+        if let Some(srv) = &self.bridge_server {
+            srv.reset_stream();
         }
     }
 
@@ -395,6 +842,7 @@ impl AudioOut {
         timeline_scale: f64,
         fade_ms: f64,
     ) -> bool {
+        self.reset_bridge_stream();
         // 旧句柄让位:带短淡出(与新句柄的淡入交叉,变速替换/换曲无
         // 硬切);fade_ms = 0(用户关淡入淡出)时瞬切。kira 的
         // stop(tween) = 补间到静音后停止。
@@ -583,6 +1031,7 @@ impl AudioOut {
 
     /// 跳到音乐时间 `ms`(换算到当前文件的素材时间)。
     pub fn seek(&mut self, ms: f32) {
+        self.reset_bridge_stream();
         let secs = ms.max(0.0) as f64 / 1000.0 / self.timeline_scale;
         if let Some(h) = &mut self.bgm {
             h.seek_to(secs);
@@ -1173,5 +1622,40 @@ mod tests {
                 .expect("整曲容错解码不应因单个损坏帧失败");
         assert_eq!(static_data.sample_rate, 44_100);
         assert_eq!(static_data.frames.len(), 4 * 1152);
+    }
+
+    #[test]
+    fn encode_audio_packet_header_and_payload_layout() {
+        let samples = [0.25f32, -0.5, 0.75, 1.0];
+        let pkt = encode_audio_packet(7, 48_000, &samples);
+        assert_eq!(pkt.len(), AUDIO_FRAME_HEADER_SIZE + samples.len() * 4);
+        assert_eq!(&pkt[0..4], b"ARAU");
+        assert_eq!(u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]), 7);
+        assert_eq!(u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]), 48_000);
+        for (i, &expected) in samples.iter().enumerate() {
+            let off = AUDIO_FRAME_HEADER_SIZE + i * 4;
+            let got = f32::from_le_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn bridge_audio_backend_initializes_and_updates_sample_rate() {
+        let srv = WeAudioServer::start(48_000).expect("启动 WE 音频服务失败");
+        assert!(srv.port() > 0);
+        let gen0 = srv.generation();
+        let out = AudioOut::new_bridge(48_000, srv.clone()).expect("创建 Bridge AudioOut 失败");
+        assert!(out.is_bridge());
+
+        out.set_bridge_sample_rate(44_100);
+        assert_eq!(srv.sample_rate(), 44_100);
+        assert!(srv.generation() > gen0, "切换采样率应递增 generation");
+
+        let gen1 = srv.generation();
+        out.reset_bridge_stream();
+        assert_eq!(srv.generation(), gen1 + 1);
+
+        drop(out);
+        srv.stop();
     }
 }

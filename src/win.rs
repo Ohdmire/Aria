@@ -34,12 +34,13 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, MONITORINFOEXW, MapWindowPoints,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EnumWindows, FindWindowExW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
+    FindWindowExW,
     FindWindowW, GA_PARENT, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, RegisterClassExW, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
     CallWindowProcW, GetAncestor,
     GetDesktopWindow, GetParent, GetWindowRect,
-    GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_WNDPROC, HWND_BOTTOM, IsIconic,
+    GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_WNDPROC, HWND_BOTTOM, HWND_TOP, IsIconic,
     IsWindow,
     IsWindowVisible, LWA_ALPHA, MONITORINFOF_PRIMARY, SIZE_MINIMIZED, SMTO_NORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
@@ -70,6 +71,19 @@ pub struct Monitor {
 /// 枚举当前桌面显示器(Lively DisplayManager 同款:EnumDisplayMonitors +
 /// MONITORINFOEXW)。失败/空表时返回空。
 pub fn list_monitors() -> Vec<Monitor> {
+    list_monitors_impl(true)
+}
+
+/// 轻量枚举当前桌面显示器几何信息与主屏标记（跳过 `EnumDisplayDevicesW` EDID 查询）。
+pub fn list_monitors_geometry() -> Vec<Monitor> {
+    list_monitors_impl(false)
+}
+
+fn list_monitors_impl(with_model: bool) -> Vec<Monitor> {
+    struct EnumCtx {
+        out: Vec<Monitor>,
+        with_model: bool,
+    }
     unsafe {
         unsafe extern "system" fn mon_enum(
             hmon: HMONITOR,
@@ -77,7 +91,7 @@ pub fn list_monitors() -> Vec<Monitor> {
             _rect: *mut RECT,
             lparam: LPARAM,
         ) -> BOOL {
-            let out = &mut *(lparam.0 as *mut Vec<Monitor>);
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
             unsafe {
                 let mut mi = MONITORINFOEXW::default();
                 mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -96,8 +110,12 @@ pub fn list_monitors() -> Vec<Monitor> {
                             .unwrap_or(mi.szDevice.len())],
                     );
                     let r = mi.monitorInfo.rcMonitor;
-                    let model = monitor_model(&device);
-                    out.push(Monitor {
+                    let model = if ctx.with_model {
+                        monitor_model(&device)
+                    } else {
+                        String::new()
+                    };
+                    ctx.out.push(Monitor {
                         device,
                         model,
                         x: r.left,
@@ -110,14 +128,17 @@ pub fn list_monitors() -> Vec<Monitor> {
             }
             true.into()
         }
-        let mut out: Vec<Monitor> = Vec::new();
+        let mut ctx = EnumCtx {
+            out: Vec::new(),
+            with_model,
+        };
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(mon_enum),
-            LPARAM(&mut out as *mut Vec<Monitor> as isize),
+            LPARAM(&mut ctx as *mut EnumCtx as isize),
         );
-        out
+        ctx.out
     }
 }
 
@@ -274,7 +295,7 @@ pub fn monitor_refresh_hz_for(device: Option<&str>) -> u32 {
         }
     };
     if is_span_mode(device) || is_duplicate_mode(device) {
-        let max_hz = list_monitors()
+        let max_hz = list_monitors_geometry()
             .into_iter()
             .filter_map(|m| query(Some(&m.device)))
             .max();
@@ -548,10 +569,60 @@ unsafe fn direct_children(parent: HWND) -> Vec<HWND> {
     out
 }
 
+static WE_COMPAT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ZORDER_COOLDOWN_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ZORDER_REPAIRS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// 开启/关闭 Wallpaper Engine 共存兼容模式:
+/// - 经典布局挂进 `WorkerW` 时使用 `HWND_TOP`(压过 WE 占位页,仍位于 `DefView` 之下);
+/// - 挂载期尽量复用已有桌面层,避免无谓发送 `0x052C` 触发 Shell 重组;
+/// - `keep_workerw_under` 仅归位自身窗口(不碰 WE 窗口句柄),并带争夺频率防抖;
+pub fn set_we_compat_mode(on: bool) {
+    WE_COMPAT_MODE.store(on, std::sync::atomic::Ordering::Release);
+    if !on {
+        ZORDER_COOLDOWN_UNTIL_MS.store(0, std::sync::atomic::Ordering::Release);
+        if let Ok(mut v) = ZORDER_REPAIRS.lock() {
+            v.clear();
+        }
+    }
+}
+
+fn we_compat_mode() -> bool {
+    WE_COMPAT_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// WE 兼容模式下检查并记录一次自身 Z-order 归位:5 秒内超过 6 次则冷却 10 秒防闪烁。
+fn allow_zorder_repair() -> bool {
+    let now = now_epoch_ms();
+    let cool = ZORDER_COOLDOWN_UNTIL_MS.load(std::sync::atomic::Ordering::Acquire);
+    if now < cool {
+        return false;
+    }
+    if let Ok(mut hist) = ZORDER_REPAIRS.lock() {
+        hist.retain(|&t| now.saturating_sub(t) <= 5_000);
+        if hist.len() >= 6 {
+            ZORDER_COOLDOWN_UNTIL_MS.store(now + 10_000, std::sync::atomic::Ordering::Release);
+            hist.clear();
+            log::warn!("[attach] 检测到 5s 内频繁 Z-order 争夺,暂停自动归位 10s 以防闪烁");
+            return false;
+        }
+        hist.push(now);
+    }
+    true
+}
+
 /// raised desktop 保活(Lively `EnsureWorkerWZOrder` + WorkerW 销毁后重排):
 /// 静态壁纸 WorkerW 必须留在 Progman 最底,自己的窗口留在 DefView 正下方。
 /// WorkerW 不见了就再请求 shell 生一次(5s 节流,避免每秒重组桌面)。
 /// 只在 z 序真的错了时才 SetWindowPos。
+/// WE 兼容模式下只调整自身窗口紧贴 DefView 正下方,并带争夺频率保护。
 pub fn keep_workerw_under(child: HWND) {
     unsafe {
         if child.is_invalid() || !IsWindow(Some(child)).as_bool() {
@@ -562,6 +633,36 @@ pub fn keep_workerw_under(child: HWND) {
             return;
         }
         if (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0 {
+            return;
+        }
+        if we_compat_mode() {
+            if GetAncestor(child, GA_PARENT) != progman {
+                return;
+            }
+            let defview = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                .unwrap_or_default();
+            if defview.is_invalid() {
+                return;
+            }
+            let kids = direct_children(progman);
+            let above = |h: HWND| kids.iter().position(|c| *c == h);
+            // 目标:自身窗口紧贴 DefView 正下方(压在 WE 占位页之上,图标之下)
+            let need_fix = match (above(defview), above(child)) {
+                (Some(d), Some(c)) => c != d + 1,
+                _ => false,
+            };
+            if need_fix && allow_zorder_repair() {
+                let _ = SetWindowPos(
+                    child,
+                    Some(defview),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                log::info!("[attach] WE 共存模式:壁纸窗口重新归位到 DefView {:?} 正下方", defview.0);
+            }
             return;
         }
         let mut workerw = shell_workerw_child(progman);
@@ -631,7 +732,7 @@ pub type MonitorBounds = (i32, i32, u32, u32);
 /// - 指定 `device` 且在线 → 返回该显示器的实时 bounds;
 /// - 指定 `device` 但已拔出 → 回落主屏(或首屏);
 /// - 未指定 `device` 且有显式 `fallback` → 使用 `fallback`(兼容仅传 bounds 的调用方);
-/// - 两者皆空(`"默认"`) → 返回主屏(或首屏),绝不误跨屏。
+/// - 两者皆空(`"默认"`) → 返回主屏(或首屏)。
 pub fn pick_monitor_bounds(
     monitors: &[Monitor],
     device: Option<&str>,
@@ -963,6 +1064,294 @@ pub fn create_layered_wallpaper_window(width: i32, height: i32) -> Result<HWND> 
     }
 }
 
+/// Wallpaper Engine 共存双层宿主容器（对齐 `WPEDesktopCEFWindow` -> `CefBrowserWindow` 结构）。
+/// - `container` 挂在 `shell_parent`（`Progman -> WorkerW` 或经典 `WorkerW`）下 `[0]` 号位，
+///   带 `WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP` 且**不调** `SetLayeredWindowAttributes`；
+/// - winit DX12 子窗口挂在 `container` 下，只带 `WS_EX_NOREDIRECTIONBITMAP`。
+#[derive(Clone, Copy)]
+pub struct WeHostContainer {
+    pub shell_parent: HWND,
+    pub container: HWND,
+    pub width: u32,
+    pub height: u32,
+}
+
+static WE_HOST_CLASS_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 创建并定位 Wallpaper Engine 共存双层宿主容器。
+pub fn create_we_host_container(bounds: Option<MonitorBounds>) -> Result<WeHostContainer> {
+    unsafe {
+        let progman = find_progman();
+        if progman.is_invalid() || !IsWindow(Some(progman)).as_bool() {
+            bail!("未找到 Progman");
+        }
+        let raised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+        let shell_parent = if raised {
+            // Win11 24H2+/26200: WE 的 WPEDesktopCEFWindow 位于 Progman 的子 WorkerW 内。
+            let ww = shell_workerw_child(progman);
+            if !ww.is_invalid() && IsWindow(Some(ww)).as_bool() {
+                ww
+            } else {
+                progman
+            }
+        } else {
+            let layer = locate_classic_layer(HWND::default(), pid_of(progman));
+            if layer.worker.is_invalid() || !IsWindow(Some(layer.worker)).as_bool() {
+                bail!("经典布局未找到 WorkerW");
+            }
+            layer.worker
+        };
+
+        let class_name: Vec<u16> = "AriaWeHost\0".encode_utf16().collect();
+        if !WE_HOST_CLASS_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            SetLastError(WIN32_ERROR(0));
+            let atom = RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wallpaper_wndproc),
+                hInstance: module_instance(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            });
+            if atom == 0 {
+                let err = GetLastError().0;
+                // 1410 = ERROR_CLASS_ALREADY_EXISTS（无害）
+                if err != 1410 {
+                    WE_HOST_CLASS_REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    bail!("RegisterClassExW(AriaWeHost) 失败: err={err}");
+                }
+            }
+        }
+
+        let (px, py, w, h) = target_rect_in_parent(shell_parent, bounds);
+        let w = w.max(1);
+        let h = h.max(1);
+        let ex_style = WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TRANSPARENT
+            | WS_EX_LAYERED
+            | WINDOW_EX_STYLE(WS_EX_NOREDIRECTIONBITMAP as u32);
+        let container = CreateWindowExW(
+            ex_style,
+            PCWSTR(class_name.as_ptr()),
+            w!("Aria WE Host"),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            px,
+            py,
+            w as i32,
+            h as i32,
+            Some(shell_parent),
+            None,
+            Some(module_instance()),
+            None,
+        )
+        .map_err(|e| {
+            if is_low_integrity() {
+                anyhow::anyhow!(
+                    "CreateWindowExW(AriaWeHost) 失败: {e}（当前进程处于低完整性级别 Low Integrity，Windows 禁止附加到桌面层，请将 aria.exe 移出受限目录后运行）"
+                )
+            } else {
+                anyhow::anyhow!("CreateWindowExW(AriaWeHost): {e}")
+            }
+        })?;
+
+        // 与 WPEDesktopCEFWindow 保持一致，交由 DWM 直接合成容器内子窗口的 DX12 SwapChain
+        if shell_parent == progman {
+            let defview =
+                FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                    .unwrap_or_default();
+            if !defview.is_invalid() {
+                let _ = SetWindowPos(
+                    container,
+                    Some(defview),
+                    px,
+                    py,
+                    w as i32,
+                    h as i32,
+                    SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            // WorkerW 内置顶到 [0] 号位，直接压过 WE 的 [1] WPEDesktopCEFWindow。
+            let _ = SetWindowPos(
+                container,
+                Some(HWND_TOP),
+                px,
+                py,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+
+        log::info!(
+            "[attach] WE 双层容器就绪: shell_parent={:?} ({}) container={:?} rect=({px},{py},{w}×{h}) ex={:#x}",
+            shell_parent.0,
+            class_name_safe(shell_parent),
+            container.0,
+            GetWindowLongPtrW(container, GWL_EXSTYLE)
+        );
+        Ok(WeHostContainer {
+            shell_parent,
+            container,
+            width: w,
+            height: h,
+        })
+    }
+}
+
+unsafe fn class_name_safe(hwnd: HWND) -> String {
+    unsafe { class_name(hwnd) }
+}
+
+/// 整理 WE 双层容器内的 winit DX12 子窗口样式（对齐 `CefBrowserWindow`：
+/// 保留 `WS_EX_NOREDIRECTIONBITMAP`，不加 `WS_EX_LAYERED`，不调 `SetLayeredWindowAttributes`）。
+pub fn seal_we_child(child: HWND, container: HWND, width: u32, height: u32) {
+    unsafe {
+        let mut style = GetWindowLongPtrW(child, GWL_STYLE);
+        style &= !(WS_POPUP.0 as isize | WS_CAPTION.0 as isize);
+        style |= (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN).0 as isize;
+        SetWindowLongPtrW(child, GWL_STYLE, style);
+
+        let mut ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
+        ex &= !(WS_EX_LAYERED.0 as isize);
+        ex |= WS_EX_NOACTIVATE.0 as isize
+            | WS_EX_TOOLWINDOW.0 as isize
+            | WS_EX_NOREDIRECTIONBITMAP;
+        SetWindowLongPtrW(child, GWL_EXSTYLE, ex);
+
+        let _ = SetParent(child, Some(container));
+        let _ = SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            width.max(1) as i32,
+            height.max(1) as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(child, SW_SHOWNOACTIVATE);
+        log::info!(
+            "[attach] WE 子窗口已封印: child={:?} parent={:?} {}×{} ex={:#x}",
+            child.0,
+            GetAncestor(child, GA_PARENT).0,
+            width,
+            height,
+            GetWindowLongPtrW(child, GWL_EXSTYLE)
+        );
+    }
+}
+
+/// 保活 WE 双层容器 Z-order（带争夺频率防抖）。
+pub fn keep_we_container_on_top(container: HWND, shell_parent: HWND) {
+    unsafe {
+        if container.is_invalid()
+            || shell_parent.is_invalid()
+            || !IsWindow(Some(container)).as_bool()
+            || !IsWindow(Some(shell_parent)).as_bool()
+        {
+            return;
+        }
+        let parent_cls = class_name(shell_parent);
+        if parent_cls == "Progman" {
+            let defview =
+                FindWindowExW(Some(shell_parent), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                    .unwrap_or_default();
+            if defview.is_invalid() {
+                return;
+            }
+            let kids = direct_children(shell_parent);
+            let above = |h: HWND| kids.iter().position(|c| *c == h);
+            let need_fix = match (above(defview), above(container)) {
+                (Some(d), Some(c)) => c != d + 1,
+                _ => false,
+            };
+            if need_fix && allow_zorder_repair() {
+                let _ = SetWindowPos(
+                    container,
+                    Some(defview),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                log::info!(
+                    "[attach] WE 容器重新归位到 DefView {:?} 正下方",
+                    defview.0
+                );
+            }
+        } else {
+            let kids = direct_children(shell_parent);
+            if kids.first().copied() != Some(container) && allow_zorder_repair() {
+                let _ = SetWindowPos(
+                    container,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                log::info!(
+                    "[attach] WE 容器在 WorkerW {:?} 内重新置顶",
+                    shell_parent.0
+                );
+            }
+        }
+    }
+}
+
+/// 调整 WE 双层容器及其内部 DX12 子窗口至目标显示器区域。
+pub fn fill_we_container(
+    container: HWND,
+    child: HWND,
+    shell_parent: HWND,
+    bounds: Option<MonitorBounds>,
+) -> (u32, u32) {
+    unsafe {
+        let (px, py, w, h) = target_rect_in_parent(shell_parent, bounds);
+        let w = w.max(1);
+        let h = h.max(1);
+        let _ = SetWindowPos(
+            container,
+            None,
+            px,
+            py,
+            w as i32,
+            h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if !child.is_invalid() && IsWindow(Some(child)).as_bool() {
+            let _ = SetWindowPos(
+                child,
+                None,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        keep_we_container_on_top(container, shell_parent);
+        let _ = InvalidateRect(Some(shell_parent), None, false);
+        (w, h)
+    }
+}
+
+/// 销毁 WE 双层宿主容器并通知父窗口轻量重绘
+pub fn destroy_we_container(container: HWND, shell_parent: HWND) {
+    unsafe {
+        if !container.is_invalid() && IsWindow(Some(container)).as_bool() {
+            let _ = DestroyWindow(container);
+        }
+        if !shell_parent.is_invalid() && IsWindow(Some(shell_parent)).as_bool() {
+            let _ = InvalidateRect(Some(shell_parent), None, false);
+        }
+    }
+}
+
 pub fn hwnd_raw(hwnd: HWND) -> Option<raw_window_handle::RawWindowHandle> {
     let nz = std::num::NonZeroIsize::new(hwnd.0 as isize)?;
     Some(raw_window_handle::RawWindowHandle::Win32(
@@ -999,6 +1388,149 @@ pub fn ensure_layered(child: HWND) {
             "[attach] ensure_layered ex={:#x}",
             GetWindowLongPtrW(child, GWL_EXSTYLE)
         );
+    }
+}
+
+/// Windows 高精度定时器守卫（`timeBeginPeriod` / `timeEndPeriod` 配对调用）。
+pub struct HighResTimer {
+    period_ms: u32,
+}
+
+impl HighResTimer {
+    pub fn new(period_ms: u32) -> Option<Self> {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        let rc = unsafe { timeBeginPeriod(period_ms) };
+        if rc == 0 {
+            log::info!("[timer] 已启用 {period_ms}ms 系统定时器精度");
+            Some(Self { period_ms })
+        } else {
+            log::warn!("[timer] timeBeginPeriod({period_ms}) 失败: rc={rc}");
+            None
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(self.period_ms);
+        }
+    }
+}
+
+/// 分离控制台窗口（避免 debug 构建下 WE 应用壁纸进程弹出控制台干扰 HWND 捕获）。
+pub fn detach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    unsafe {
+        let _ = FreeConsole();
+    }
+}
+
+/// 将窗口类背景刷设为纯黑（防止 WE 应用壁纸窗口在首帧提交前闪白屏）。
+pub fn set_window_black_bg(hwnd: HWND) {
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetStockObject(i: i32) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetClassLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
+    }
+    const BLACK_BRUSH: i32 = 4;
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    unsafe {
+        let brush = GetStockObject(BLACK_BRUSH);
+        if brush != 0 {
+            let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+/// 检测当前进程是否运行在低于 Medium (`0x2000`) 的完整性级别（如受 Low Mandatory Level
+/// NTFS 标签影响的目录）。低完整性进程无法在 `explorer.exe`（Medium）的 `Progman`/`WorkerW`
+/// 下创建子窗口，也无法写入 `%APPDATA%` 下的设置文件。
+pub fn is_low_integrity() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut core::ffi::c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut core::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut core::ffi::c_void,
+            token_information_class: u32,
+            token_information: *mut core::ffi::c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn GetSidSubAuthorityCount(sid: *mut core::ffi::c_void) -> *mut u8;
+        fn GetSidSubAuthority(sid: *mut core::ffi::c_void, sub_authority: u32) -> *mut u32;
+    }
+
+    unsafe {
+        let mut token: *mut core::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut len: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, std::ptr::null_mut(), 0, &mut len);
+        if len < std::mem::size_of::<SidAndAttributes>() as u32 {
+            let _ = CloseHandle(token);
+            return false;
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            len,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 {
+            return false;
+        }
+        let tml = &*(buf.as_ptr() as *const SidAndAttributes);
+        if tml.sid.is_null() {
+            return false;
+        }
+        let count_ptr = GetSidSubAuthorityCount(tml.sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return false;
+        }
+        let rid_ptr = GetSidSubAuthority(tml.sid, (*count_ptr - 1) as u32);
+        if rid_ptr.is_null() {
+            return false;
+        }
+        *rid_ptr < SECURITY_MANDATORY_MEDIUM_RID
     }
 }
 
@@ -1135,7 +1667,8 @@ fn attach_impl(child: HWND, bounds: Option<MonitorBounds>, screen_place: bool) -
         // 每次都重新 find_progman。已有 WorkerW 就不再发,避免每次
         // 重新封样式都触发一次桌面重组。
         let progman = find_progman();
-        if !progman.is_invalid()
+        if !we_compat_mode()
+            && !progman.is_invalid()
             && (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0
             && shell_workerw_child(progman).is_invalid()
             && spawn_workerw_throttled(progman)
@@ -1352,9 +1885,15 @@ unsafe fn attach_once(child: HWND, bounds: Option<MonitorBounds>) -> WallpaperHo
     }
     let (px, py, w, h) = target_rect_in_parent(parent, bounds);
     if w > 0 && h > 0 {
+        let insert_after = if we_compat_mode() {
+            // WE 共存模式:在 WorkerW 内置顶以压过 WE 占位页(WorkerW 整体仍在图标层 DefView 之下)
+            HWND_TOP
+        } else {
+            HWND_BOTTOM
+        };
         let _ = SetWindowPos(
             child,
-            Some(HWND_BOTTOM),
+            Some(insert_after),
             px,
             py,
             w as i32,
@@ -1432,13 +1971,16 @@ pub fn refresh_desktop() {
             let raised =
                 (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
             let _ = InvalidateRect(Some(progman), None, true);
-            if raised {
+            if raised || we_compat_mode() {
                 let ww = shell_workerw_child(progman);
                 if !ww.is_invalid() && IsWindow(Some(ww)).as_bool() {
                     let _ = InvalidateRect(Some(ww), None, true);
                 }
                 return;
             }
+        }
+        if we_compat_mode() {
+            return;
         }
         let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, SPIF_UPDATEINIFILE);
     }
@@ -1549,5 +2091,10 @@ mod monitor_tests {
             None,
             "拷贝模式窗口必须铺满整个虚拟桌面"
         );
+    }
+
+    #[test]
+    fn is_low_integrity_does_not_panic() {
+        let _ = is_low_integrity();
     }
 }

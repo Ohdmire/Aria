@@ -332,6 +332,7 @@ enum Field {
     HotkeyPrev,
     HotkeyToggle,
     HotkeyNext,
+    WePort,
     NumVolume,
     NumBgm,
     NumHits,
@@ -419,6 +420,12 @@ struct PlayStatus {
     loaded_start: f64,
     /// 合并后的 Kiai 高潮时间段 `(start_secs, end_secs)` (由 `loaded` 事件上报)。
     kiai_ranges: Vec<(f64, f64)>,
+    /// 子进程 WE 音频代理服务当前监听端口（0 = 关闭）。
+    we_audio_port: u16,
+    /// 子进程是否存在活跃的渲染表面（窗口 + GPU 会话已就绪）。
+    rendering: bool,
+    /// 子进程最新上报的错误消息（主进程 poll 时消费并弹 toast）。
+    last_error: Option<String>,
 }
 
 struct Editor {
@@ -1130,6 +1137,17 @@ struct App {
     // 子进程 / 状态
     child: Option<crate::ctl::ChildCtl>,
     status: Arc<Mutex<PlayStatus>>,
+    // Wallpaper Engine 控制信标服务与同步缓存
+    we_bridge: Option<Arc<crate::we_bridge::WeBridgeServer>>,
+    we_bridge_err: Option<String>,
+    we_last_ctrl: Option<(bool, bool, bool, u32)>,
+    we_last_delay_ms: f32,
+    we_last_audio_port: u16,
+    we_last_ui_state: (bool, bool, bool, usize),
+    #[cfg(windows)]
+    we_installing: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    we_install_result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
     // 文本编辑
     edit: Option<Editor>,
     edit_ctx: Option<EditCtxMenu>,
@@ -1419,6 +1437,7 @@ impl App {
             Field::HotkeyPrev,
             Field::HotkeyToggle,
             Field::HotkeyNext,
+            Field::WePort,
             Field::NumVolume,
             Field::NumBgm,
             Field::NumHits,
@@ -1465,6 +1484,16 @@ impl App {
             sel_anchor: None,
             child: None,
             status: Arc::new(Mutex::new(PlayStatus::default())),
+            we_bridge: None,
+            we_bridge_err: None,
+            we_last_ctrl: None,
+            we_last_delay_ms: -1.0,
+            we_last_audio_port: 0,
+            we_last_ui_state: (false, false, false, 0),
+            #[cfg(windows)]
+            we_installing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(windows)]
+            we_install_result: Arc::new(Mutex::new(None)),
             edit: None,
             edit_ctx: None,
             text_layouts: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
@@ -1545,6 +1574,13 @@ impl App {
         sync_close_mode(&app.settings);
         // 全局快捷键:按已保存的组合注册(默认关闭 = 空表;幂等)
         crate::hotkeys::start(&app.settings);
+        #[cfg(windows)]
+        if crate::win::is_low_integrity() {
+            let msg = "当前位于低完整性目录(Low Integrity)，无法附加桌面壁纸或保存设置，请将程序复制到普通目录运行";
+            log::warn!("{msg}");
+            app.toast(msg);
+        }
+        app.sync_we_bridge_server();
         app.spawn_library_load();
         app.load_queue();
         // 队列为空时默认落在曲库,避免一进来只看到空列表
@@ -1825,10 +1861,73 @@ impl App {
 
     // ---- 播放 ----
 
+    fn sync_we_bridge_server(&mut self) {
+        if !self.settings.we_bridge_enabled {
+            if let Some(srv) = self.we_bridge.take() {
+                srv.stop();
+            }
+            self.we_bridge_err = None;
+            self.we_last_audio_port = 0;
+            self.sync_we_to_child(true);
+            return;
+        }
+        let target_port = self.settings.we_bridge_port;
+        let need_start = self
+            .we_bridge
+            .as_ref()
+            .is_none_or(|s| s.port() != target_port);
+        if need_start {
+            if let Some(old) = self.we_bridge.take() {
+                old.stop();
+            }
+            match crate::we_bridge::WeBridgeServer::start(target_port) {
+                Ok(srv) => {
+                    self.we_bridge = Some(srv);
+                    self.we_bridge_err = None;
+                }
+                Err(e) => {
+                    log::error!("[we-bridge] {e}");
+                    self.we_bridge_err = Some(e);
+                }
+            }
+        }
+        self.sync_we_to_child(true);
+    }
+
+    fn sync_we_to_child(&mut self, force: bool) {
+        let enabled = self.settings.we_bridge_enabled;
+        let snap = if enabled {
+            self.we_bridge
+                .as_ref()
+                .map(|s| s.snapshot())
+                .unwrap_or_default()
+        } else {
+            crate::we_bridge::WeBridgeSnapshot::default()
+        };
+        let ctrl_key = (enabled, snap.active, snap.paused, snap.sample_rate);
+        if force || self.we_last_ctrl != Some(ctrl_key) {
+            self.we_last_ctrl = Some(ctrl_key);
+            self.send(json!({
+                "cmd": "set_we_control",
+                "enabled": enabled,
+                "active": snap.active,
+                "paused": snap.paused,
+                "sample_rate": snap.sample_rate,
+            }));
+        }
+        if enabled && (force || (snap.audio_delay_ms - self.we_last_delay_ms).abs() >= 1.0) {
+            self.we_last_delay_ms = snap.audio_delay_ms;
+            self.send(json!({
+                "cmd": "set_we_audio_delay",
+                "ms": snap.audio_delay_ms,
+            }));
+        }
+    }
+
     fn spawn_if_needed(&mut self) {
         let dead = self.child.as_mut().map(|c| !c.alive()).unwrap_or(true);
         if dead {
-            self.child = spawn_wallpaper(self.status.clone());
+            self.child = spawn_wallpaper(self.status.clone(), self.settings.we_bridge_enabled);
             // 新进程的默认渲染模式是 AutoPause,必须把保存的设置补上
             if self.child.is_some() {
                 self.send_child_settings();
@@ -2346,9 +2445,10 @@ impl App {
         self.open_menu = None;
         self.close_remember = false;
         self.reset_confirm = false;
-        // 自启 / 日志的外部状态也回到默认
+        // 自启 / 日志 / WE 联动的外部状态也回到默认
         let _ = crate::settings::set_autostart(false);
         crate::logging::set_enabled(false);
+        self.sync_we_bridge_server();
         self.persist();
         // 曲库源 / 路径 / Unicode 显示已恢复默认,重新解析曲库
         self.spawn_library_load();
@@ -2364,6 +2464,8 @@ impl App {
     /// 也不会生效 —— 全屏遮挡时画面照样被拆掉(和 Tauri 版 `ctl::spawn_child`
     /// 起播前的那一批 `Set*` 命令完全对应)。
     fn send_child_settings(&mut self) {
+        // 先下发 WE 门控，防止 play_on_start 加载时抢跑建窗或误开本机声卡
+        self.sync_we_to_child(true);
         let (
             volume,
             hits_volume,
@@ -2689,6 +2791,7 @@ impl App {
             st.duration = 0.0;
             st.playing = false;
             st.ended = false;
+            st.rendering = false;
         }
     }
 
@@ -3104,6 +3207,10 @@ impl App {
                 self.settings.hotkeys_enabled = !self.settings.hotkeys_enabled;
                 self.apply_hotkeys();
             }
+            "we_bridge_enabled" => {
+                self.settings.we_bridge_enabled = !self.settings.we_bridge_enabled;
+                self.sync_we_bridge_server();
+            }
             _ => {}
         }
         self.persist();
@@ -3501,6 +3608,7 @@ impl App {
             Field::HotkeyPrev => self.settings.hotkey_prev.clone().unwrap_or_default(),
             Field::HotkeyToggle => self.settings.hotkey_toggle.clone().unwrap_or_default(),
             Field::HotkeyNext => self.settings.hotkey_next.clone().unwrap_or_default(),
+            Field::WePort => self.settings.we_bridge_port.to_string(),
             _ => {
                 // 数值输入:点击后清空,直接输入新值;留空提交则保持原值
                 String::new()
@@ -3714,6 +3822,17 @@ impl App {
             Field::HotkeyNext => {
                 self.settings.hotkey_next = opt(text);
                 self.apply_hotkeys();
+            }
+            Field::WePort => {
+                match text.parse::<u16>() {
+                    Ok(p) if p >= 1024 => {
+                        self.settings.we_bridge_port = p;
+                        self.sync_we_bridge_server();
+                    }
+                    _ => {
+                        self.toast(crate::t!("toast.we_port_invalid"));
+                    }
+                }
             }
             _ => {
                 if let Some(kind) = Self::field_kind(ed.field) {
@@ -4068,6 +4187,53 @@ impl App {
                 crate::hotkeys::Action::Toggle => self.toggle_pause(),
                 crate::hotkeys::Action::Next => self.step(1),
             }
+        }
+        // 消费子进程上报的错误消息并弹 toast 提示，避免无声失败
+        let child_err = self
+            .status
+            .lock()
+            .ok()
+            .and_then(|mut st| st.last_error.take());
+        if let Some(err) = child_err {
+            self.toast(err);
+            dirty = true;
+        }
+        // 同步 WE 控制信标服务、音频端口与渲染状态
+        if self.settings.we_bridge_enabled {
+            let (we_audio_port, playing_now, child_rendering) = self
+                .status
+                .lock()
+                .map(|st| (st.we_audio_port, st.playing, st.rendering))
+                .unwrap_or((0, false, false));
+            if let Some(srv) = self.we_bridge.clone() {
+                if we_audio_port != self.we_last_audio_port {
+                    self.we_last_audio_port = we_audio_port;
+                    srv.set_audio_port(we_audio_port);
+                }
+                let snap = srv.snapshot();
+                let rendering = snap.active && child_rendering;
+                srv.set_aria_state(rendering, rendering && playing_now);
+                let ui_state = (snap.active, snap.paused, self.we_bridge_err.is_some(), snap.client_count);
+                if ui_state != self.we_last_ui_state {
+                    self.we_last_ui_state = ui_state;
+                    dirty = true;
+                }
+            }
+            self.sync_we_to_child(false);
+        }
+        #[cfg(windows)]
+        let we_install_res = self.we_install_result.lock().unwrap().take();
+        #[cfg(windows)]
+        if let Some(res) = we_install_res {
+            match res {
+                Ok(dst) => {
+                    self.toast(crate::tf!("toast.we_installed", path = dst.display().to_string()));
+                }
+                Err(e) => {
+                    self.toast(crate::tf!("toast.we_install_failed", err = e));
+                }
+            }
+            dirty = true;
         }
         let (t, playing, dur) = {
             let st = self.status.lock().unwrap();
@@ -4585,8 +4751,97 @@ impl ThumbLoader {
     }
 }
 
-/// 拉起壁纸子进程。
-fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCtl> {
+/// 处理壁纸子进程 / WE 应用壁纸上报的一行 JSON 事件。返回 `true` 表示收到 `exited`。
+fn apply_wall_event_line(status: &Arc<Mutex<PlayStatus>>, line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match v["event"].as_str() {
+        Some("ready") => {
+            log::info!(
+                "[wall] 壁纸窗口就绪: {}x{} {}Hz",
+                v["width"].as_u64().unwrap_or(0),
+                v["height"].as_u64().unwrap_or(0),
+                v["refreshHz"].as_u64().or_else(|| v["refresh_hz"].as_u64()).unwrap_or(0)
+            );
+        }
+        Some("status") => {
+            let t = v["tMs"].as_f64().or_else(|| v["t_ms"].as_f64()).unwrap_or(0.0);
+            let playing = v["playing"].as_bool().unwrap_or(false);
+            let speed = v["speed"].as_f64().unwrap_or(0.0);
+            let rendering = v["rendering"].as_bool().unwrap_or(false);
+            if let Ok(mut st) = status.lock() {
+                st.t = t / 1000.0;
+                st.playing = playing;
+                st.rendering = rendering;
+                if speed > 0.0 {
+                    st.speed = speed;
+                }
+            }
+        }
+        Some("loaded") => {
+            let dur_ms = v["durationMs"].as_f64().unwrap_or(0.0);
+            log::info!("[wall] 曲目已加载: duration={dur_ms:.0}ms");
+            let start_secs = v["startMs"].as_f64().unwrap_or(0.0) / 1000.0;
+            let kiai_ranges = v["kiaiRanges"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            let s = pair.first()?.as_f64()? / 1000.0;
+                            let e = pair.get(1)?.as_f64()? / 1000.0;
+                            (e > s).then_some((s, e))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(mut st) = status.lock() {
+                st.duration = dur_ms / 1000.0;
+                st.loaded_start = start_secs;
+                st.t = start_secs;
+                st.kiai_ranges = kiai_ranges;
+                st.load_seq = st.load_seq.wrapping_add(1);
+            }
+        }
+        Some("error") => {
+            let msg = v["message"].as_str().unwrap_or("");
+            log::warn!("[wall] 壁纸错误: {msg}");
+            if !msg.is_empty() {
+                if let Ok(mut st) = status.lock() {
+                    st.last_error = Some(msg.to_string());
+                }
+            }
+        }
+        Some("ended") => {
+            if let Ok(mut st) = status.lock() {
+                st.ended = true;
+            }
+        }
+        Some("unloaded") | Some("detached") => {
+            if let Ok(mut st) = status.lock() {
+                st.rendering = false;
+            }
+        }
+        Some("we_audio_port") => {
+            let port = v["port"].as_u64().unwrap_or(0) as u16;
+            if let Ok(mut st) = status.lock() {
+                st.we_audio_port = port;
+            }
+        }
+        Some("exited") => {
+            if let Ok(mut st) = status.lock() {
+                st.rendering = false;
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+/// 拉起壁纸子进程（WE 联动开启时传 `ARIA_WE_BRIDGE=1` 提示子进程首帧不开本机声卡）。
+fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>, we_bridge_enabled: bool) -> Option<crate::ctl::ChildCtl> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--wallpaper")
@@ -4596,8 +4851,16 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit());
+    #[cfg(windows)]
+    if we_bridge_enabled {
+        cmd.env("ARIA_WE_BRIDGE", "1");
+    }
+    #[cfg(not(windows))]
+    let _ = we_bridge_enabled;
     #[cfg(target_os = "linux")]
-    cmd.env("ARIA_OUTPUT", "kde");
+    if std::env::var_os("ARIA_OUTPUT").is_none() {
+        cmd.env("ARIA_OUTPUT", "kde");
+    }
     let mut child = cmd.spawn().ok()?;
     let stdin = child.stdin.take()?;
     if let Some(out) = child.stdout.take() {
@@ -4605,50 +4868,8 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(out).lines() {
                 let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                match v["event"].as_str() {
-                    Some("status") => {
-                        let t = v["tMs"].as_f64().or_else(|| v["t_ms"].as_f64()).unwrap_or(0.0);
-                        let playing = v["playing"].as_bool().unwrap_or(false);
-                        let speed = v["speed"].as_f64().unwrap_or(0.0);
-                        if let Ok(mut st) = status.lock() {
-                            st.t = t / 1000.0;
-                            st.playing = playing;
-                            if speed > 0.0 {
-                                st.speed = speed;
-                            }
-                        }
-                    }
-                    Some("loaded") => {
-                        let start_secs = v["startMs"].as_f64().unwrap_or(0.0) / 1000.0;
-                        let kiai_ranges = v["kiaiRanges"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|item| {
-                                        let pair = item.as_array()?;
-                                        let s = pair.first()?.as_f64()? / 1000.0;
-                                        let e = pair.get(1)?.as_f64()? / 1000.0;
-                                        (e > s).then_some((s, e))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if let Ok(mut st) = status.lock() {
-                            st.duration = v["durationMs"].as_f64().unwrap_or(0.0) / 1000.0;
-                            st.loaded_start = start_secs;
-                            st.t = start_secs;
-                            st.kiai_ranges = kiai_ranges;
-                            st.load_seq = st.load_seq.wrapping_add(1);
-                        }
-                    }
-                    Some("ended") => {
-                        if let Ok(mut st) = status.lock() {
-                            st.ended = true;
-                        }
-                    }
-                    Some("exited") => break,
-                    _ => {}
+                if apply_wall_event_line(&status, &line) {
+                    break;
                 }
             }
         });
@@ -8137,6 +8358,95 @@ impl App {
             .child(self.hotkey_row(crate::t!("action.prev"), Field::HotkeyPrev, s.hotkey_prev.clone(), cx))
             .child(self.hotkey_row(crate::t!("action.toggle"), Field::HotkeyToggle, s.hotkey_toggle.clone(), cx))
             .child(self.hotkey_row(crate::t!("action.next"), Field::HotkeyNext, s.hotkey_next.clone(), cx))
+            .children({
+                #[cfg(windows)]
+                {
+                    let we_on = s.we_bridge_enabled;
+                    let we_port_text = s.we_bridge_port.to_string();
+                    let we_snap = self.we_bridge.as_ref().map(|b| b.snapshot()).unwrap_or_default();
+                    let (status_label, status_color) = if let Some(err) = &self.we_bridge_err {
+                        (format!("{}: {err}", crate::t!("we.status_error")), 0xe5484du32)
+                    } else if we_snap.active && !we_snap.paused {
+                        (crate::t!("we.status_active").to_string(), 0x30a46cu32)
+                    } else if we_snap.active && we_snap.paused {
+                        (crate::t!("we.status_paused").to_string(), 0xf76b15u32)
+                    } else {
+                        (crate::t!("we.status_standby").to_string(), pal().dim)
+                    };
+                    let mut els: Vec<gpui::AnyElement> = vec![
+                        section(crate::t!("section.we")).into_any_element(),
+                        self.toggle_row(crate::t!("settings.we_bridge"), we_on, "we_bridge_enabled", cx).into_any_element(),
+                    ];
+                    if we_on {
+                        els.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(rgb(pal().line2))
+                                .text_sm()
+                                .child(crate::t!("settings.we_port"))
+                                .child(self.text_field(Field::WePort, &we_port_text, 104.0, cx))
+                                .into_any_element(),
+                        );
+                        els.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(rgb(pal().line2))
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(status_color))
+                                        .child(status_label),
+                                )
+                                .child(self.small_btn(crate::t!("btn.we_install"), cx, |this, cx| {
+                                    // 必须在后台线程执行，避免 ShellExecuteExW("runas") 在 UI 线程重入 GPUI RefCell。
+                                    if this
+                                        .we_installing
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let installing = this.we_installing.clone();
+                                    let result_slot = this.we_install_result.clone();
+                                    std::thread::spawn(move || {
+                                        let res = crate::we_bridge::install_we_wallpaper();
+                                        if let Ok(mut slot) = result_slot.lock() {
+                                            *slot = Some(res);
+                                        }
+                                        installing.store(false, std::sync::atomic::Ordering::Release);
+                                    });
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    els
+                }
+                #[cfg(not(windows))]
+                {
+                    Vec::<gpui::AnyElement>::new()
+                }
+            })
             .child(section(crate::t!("section.system")))
             .child(self.toggle_row(crate::t!("settings.play_on_start"), s.play_on_start, "play_on_start", cx))
             .child(self.toggle_row(crate::t!("settings.autostart"), s.autostart, "autostart", cx))
@@ -8421,15 +8731,17 @@ impl App {
                 })
         });
         if let Some(mut c) = self.child.take() {
-            let _ = c.child.kill();
-            let _ = c.child.wait();
+            c.kill_and_wait();
         }
         if let Ok(mut st) = self.status.lock() {
             st.t = 0.0;
             st.playing = false;
             st.ended = false;
+            st.we_audio_port = 0;
+            st.rendering = false;
         }
-        self.child = spawn_wallpaper(self.status.clone());
+        self.we_last_audio_port = 0;
+        self.child = spawn_wallpaper(self.status.clone(), self.settings.we_bridge_enabled);
         // 重启出来的进程同样要补齐设置(渲染模式/帧率/显示器等),否则会退回默认;
         // 子进程按需在 Load 时建壁纸窗口,若之前在播放/暂停着曲目则原地重载恢复。
         if self.child.is_some() {
@@ -11008,6 +11320,7 @@ fn window_default_size(cx: &gpui::App) -> (f32, f32) {
 }
 
 pub fn run() {
+    let _ = crate::logging::init();
     #[cfg(target_os = "linux")]
     if !single_instance() {
         return;
