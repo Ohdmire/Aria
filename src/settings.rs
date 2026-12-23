@@ -42,12 +42,17 @@ pub struct EffectiveMedia {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
     pub diff: Option<String>,
+    #[serde(default)]
     pub fail: bool,
+    #[serde(default = "default_speed")]
     pub speed: f32,
     #[serde(default)]
     pub loop_playback: bool,
+    #[serde(default)]
     pub autostart: bool,
     /// 启动后自动播放上次的曲目(默认开)。
     #[serde(default = "default_true")]
@@ -156,6 +161,7 @@ pub struct Settings {
     #[serde(default)]
     pub cursor_ripples: bool,
     /// 隐藏游玩画面模式:只渲染背景 + storyboard(隐藏 note/光标等;音频照常)。
+    #[serde(default)]
     pub gameplay_hidden: bool,
     /// 渲染模式:"always"(始终渲染,默认)/ "autopause"(全屏/最大化遮挡时
     /// 不渲染画面)/ "off"(播放器模式:不渲染,只播音乐 + 音效)。
@@ -326,6 +332,10 @@ pub struct SavedTrack {
     pub artist_u: String,
     #[serde(default)]
     pub length_ms: f64,
+}
+
+fn default_speed() -> f32 {
+    1.0
 }
 
 fn default_source() -> String {
@@ -535,10 +545,20 @@ impl Settings {
 /// 从指定数据目录读设置(非 Tauri 前端用,如 GPUI)。
 pub fn load_from(dir: &std::path::Path) -> Settings {
     let file = dir.join("settings.json");
-    let mut s: Settings = std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let mut s: Settings = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                log::warn!("[settings] 解析 {} 失败，回退默认值: {e}", file.display());
+                Settings::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => {
+            log::warn!("[settings] 读取 {} 失败，回退默认值: {e}", file.display());
+            Settings::default()
+        }
+    };
     if !matches!(s.render_mode.as_str(), "always" | "autopause" | "fs_pause" | "fs_sleep" | "off") {
         s.render_mode = default_render_mode();
     }
@@ -572,9 +592,45 @@ pub fn load_from(dir: &std::path::Path) -> Settings {
 
 /// 写入指定数据目录(非 Tauri 前端用)。
 pub fn save_to(dir: &std::path::Path, s: &Settings) {
-    let _ = std::fs::create_dir_all(dir);
-    if let Ok(json) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(dir.join("settings.json"), json);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warn!("[settings] 创建数据目录 {} 失败: {e}", dir.display());
+        return;
+    }
+    let json = match serde_json::to_string_pretty(s) {
+        Ok(j) => j,
+        Err(e) => {
+            log::warn!("[settings] 序列化设置失败: {e}");
+            return;
+        }
+    };
+    let dst = dir.join("settings.json");
+    let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, &json) {
+        log::warn!("[settings] 写入临时文件 {} 失败: {e}", tmp.display());
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e2) = std::fs::write(&dst, &json) {
+            log::warn!("[settings] 直接写入 {} 失败: {e2}", dst.display());
+        }
+        return;
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, &dst) {
+            Ok(()) => return,
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    if let Some(e) = last_err {
+        log::warn!("[settings] 原子替换 {} 失败，回退直接写入: {e}", dst.display());
+    }
+    if let Err(e) = std::fs::write(&dst, &json) {
+        log::warn!("[settings] 直接写入 {} 失败: {e}", dst.display());
     }
 }
 
@@ -924,5 +980,47 @@ mod tests {
         let reread: Settings = serde_json::from_str(&json).unwrap();
         assert!(reread.we_bridge_enabled);
         assert_eq!(reread.we_bridge_port, 19888);
+    }
+
+    #[test]
+    fn we_bridge_save_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "aria-we-save-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Settings::default();
+        s.we_bridge_enabled = true;
+        s.we_bridge_port = 19888;
+        save_to(&dir, &s);
+
+        let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "原子替换后不应残留临时文件");
+
+        let reread = load_from(&dir);
+        assert!(reread.we_bridge_enabled);
+        assert_eq!(reread.we_bridge_port, 19888);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn we_bridge_minimal_json_keeps_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "aria-we-minimal-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"we_bridge_enabled\":true,\"we_bridge_port\":19888}",
+        )
+        .unwrap();
+
+        let loaded = load_from(&dir);
+        assert!(loaded.we_bridge_enabled);
+        assert_eq!(loaded.we_bridge_port, 19888);
+        assert_eq!(loaded.speed, 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -127,8 +127,8 @@ fn on_should_close(window: &mut gpui::Window, cx: &mut gpui::App, view: &gpui::E
         return false;
     }
     if CLOSE_TO_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
-        // 退出前把窗口尺寸等最后一次改动落盘
-        let _ = view.update(cx, |this, _| this.persist());
+        // 退出前把窗口尺寸/未提交端口等最后一次改动落盘，并释放 WE 服务与壁纸子进程
+        let _ = view.update(cx, |this, _| this.prepare_exit(true));
         return true;
     }
     // 只有关闭按钮按下(或 Alt+F4)才弹。显示窗口时补来的 WM_CLOSE 没有这个状态。
@@ -1144,6 +1144,7 @@ struct App {
     we_last_delay_ms: f32,
     we_last_audio_port: u16,
     we_last_ui_state: (bool, bool, bool, usize),
+    we_retry_at: Instant,
     #[cfg(windows)]
     we_installing: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
@@ -1490,6 +1491,7 @@ impl App {
             we_last_delay_ms: -1.0,
             we_last_audio_port: 0,
             we_last_ui_state: (false, false, false, 0),
+            we_retry_at: Instant::now(),
             #[cfg(windows)]
             we_installing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(windows)]
@@ -1880,6 +1882,7 @@ impl App {
             if let Some(old) = self.we_bridge.take() {
                 old.stop();
             }
+            self.we_retry_at = Instant::now();
             match crate::we_bridge::WeBridgeServer::start(target_port) {
                 Ok(srv) => {
                     self.we_bridge = Some(srv);
@@ -2381,6 +2384,20 @@ impl App {
         crate::settings::save_to(&data_dir(), &self.settings);
         apply_palette(self.settings.theme_mode != "light", &self.settings.accent);
         sync_close_mode(&self.settings);
+    }
+
+    /// 退出前统一收尾:按需提交内联编辑并落盘，同时释放 WE 监听端口与壁纸子进程。
+    fn prepare_exit(&mut self, save: bool) {
+        if save {
+            self.commit_num_edit();
+            self.persist();
+        }
+        if let Some(srv) = self.we_bridge.take() {
+            srv.stop();
+        }
+        if let Some(mut c) = self.child.take() {
+            c.kill_and_wait();
+        }
     }
 
     /// 切换界面语言:立刻重画文案,并重做依赖语言的显示器名 / 状态行 / 托盘菜单。
@@ -3449,6 +3466,11 @@ impl App {
         )
     }
 
+    /// 失焦、切焦点或点击按钮时自动提交的字段（数值框与 WE 控制端口）。
+    fn auto_commit_field(field: Field) -> bool {
+        Self::field_kind(field).is_some() || field == Field::WePort
+    }
+
     fn field_kind(field: Field) -> Option<&'static str> {
         Some(match field {
             Field::NumVolume => "volume",
@@ -3614,10 +3636,10 @@ impl App {
                 String::new()
             }
         };
-        // 切换编辑目标时,先把上一个数值输入落账
+        // 切换编辑目标时,先把上一个数值/端口输入落账
         if self.edit.is_some() && self.edit.as_ref().map(|e| e.field) != Some(field) {
             if let Some(prev) = self.edit.as_ref().map(|e| e.field) {
-                if Self::field_kind(prev).is_some() {
+                if Self::auto_commit_field(prev) {
                     self.commit_edit();
                 }
             }
@@ -3683,7 +3705,9 @@ impl App {
     }
 
     fn filter_paste_text(field: Field, raw: &str) -> String {
-        if Self::field_kind(field).is_some() {
+        if field == Field::WePort {
+            raw.chars().filter(|c| c.is_ascii_digit()).collect()
+        } else if Self::field_kind(field).is_some() {
             raw.chars()
                 .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
                 .collect()
@@ -3774,10 +3798,10 @@ impl App {
         changed
     }
 
-    /// 数值内联输入:任何按钮点击前先落账。
+    /// 数值/端口内联输入:任何按钮点击或失焦前先落账。
     fn commit_num_edit(&mut self) {
         if let Some(ed) = self.edit.as_ref() {
-            if Self::field_kind(ed.field).is_some() {
+            if Self::auto_commit_field(ed.field) {
                 self.commit_edit();
             }
         }
@@ -3994,7 +4018,9 @@ impl App {
             _ => {
                 if !cmd && !mods.alt {
                     if let Some(ch) = &ev.keystroke.key_char {
-                        let clean: String = if Self::field_kind(field).is_some() {
+                        let clean: String = if field == Field::WePort {
+                            ch.chars().filter(|c| c.is_ascii_digit()).collect()
+                        } else if Self::field_kind(field).is_some() {
                             ch.chars()
                                 .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
                                 .collect()
@@ -4127,6 +4153,8 @@ impl App {
         if REPLACE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             #[cfg(target_os = "linux")]
             let _ = crate::kde::restore_wallpaper();
+            // 被新实例替换退出时不要回写旧内存设置，只释放端口和子进程
+            self.prepare_exit(false);
             std::process::exit(0);
         }
         if SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -4200,6 +4228,14 @@ impl App {
         }
         // 同步 WE 控制信标服务、音频端口与渲染状态
         if self.settings.we_bridge_enabled {
+            if self.we_bridge.is_none() && self.we_retry_at.elapsed() >= Duration::from_secs(2) {
+                let had_err = self.we_bridge_err.is_some();
+                self.we_retry_at = Instant::now();
+                self.sync_we_bridge_server();
+                if self.we_bridge.is_some() || had_err != self.we_bridge_err.is_some() {
+                    dirty = true;
+                }
+            }
             let (we_audio_port, playing_now, child_rendering) = self
                 .status
                 .lock()
@@ -5173,7 +5209,7 @@ impl Render for App {
                                 } else if CLOSE_TO_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
                                     #[cfg(target_os = "linux")]
                                     let _ = crate::kde::restore_wallpaper();
-                                    this.persist();
+                                    this.prepare_exit(true);
                                     std::process::exit(0);
                                 } else {
                                     this.close_ask = true;
@@ -8515,7 +8551,7 @@ impl App {
                     .child(self.danger_btn(crate::t!("action.quit_app"), cx, |this, _| {
                         #[cfg(target_os = "linux")]
                         let _ = crate::kde::restore_wallpaper();
-                        this.persist();
+                        this.prepare_exit(true);
                         std::process::exit(0);
                     })),
 
@@ -9039,6 +9075,7 @@ impl App {
                     .bg(if on { rgb(pal().accent) } else { rgb(pal().ctl) })
                     .child(if on { crate::t!("label.on") } else { crate::t!("label.off") })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.commit_num_edit();
                         this.toggle(kind);
                         cx.notify();
                     })),
@@ -10324,7 +10361,7 @@ impl App {
                                 }
                                 #[cfg(target_os = "linux")]
                                 let _ = crate::kde::restore_wallpaper();
-                                this.persist();
+                                this.prepare_exit(true);
                                 std::process::exit(0);
                             })),
                     ),
@@ -11230,6 +11267,108 @@ fn section(title: &'static str) -> impl IntoElement {
     div().pt_3().pb_1().text_xs().text_color(rgb(0x6a6a75)).child(title)
 }
 
+/// Windows 单实例:命名互斥体保证同一时刻只有一个主进程读写 settings.json。
+/// 后续实例通过命名事件通知旧实例退出并等待其释放互斥体后接管。
+#[cfg(windows)]
+fn single_instance() -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    static INSTANCE_MUTEX: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let mutex_name = wide_null(r"Local\com.ohdmire.aria.single_instance");
+    let event_name = wide_null(r"Local\com.ohdmire.aria.replace");
+
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        let err = unsafe { GetLastError() };
+        log::warn!("[single-instance] CreateMutexW 失败: err={err}");
+        return true;
+    }
+
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_exists {
+        let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+        if !ev.is_null() {
+            unsafe {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+        let wait_rc = unsafe { WaitForSingleObject(mutex, 5_000) };
+        if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
+            log::warn!("[single-instance] 等待旧实例退出超时: wait_rc={wait_rc}");
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            return false;
+        }
+    }
+
+    // 进程存活期间保留互斥体句柄，避免系统提前回收导致双开
+    INSTANCE_MUTEX.store(mutex as usize, Ordering::SeqCst);
+
+    let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
+    if !ev.is_null() {
+        unsafe {
+            let _ = ResetEvent(ev);
+        }
+        let ev_addr = ev as usize;
+        let _ = std::thread::Builder::new()
+            .name("aria-single-instance".into())
+            .spawn(move || {
+                let handle = ev_addr as *mut c_void;
+                let rc = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if rc == WAIT_OBJECT_0 {
+                    REPLACE_REQUESTED.store(true, Ordering::SeqCst);
+                }
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            });
+    }
+    true
+}
+
 /// 单实例:第一个实例监听 socket,后续实例通知它显示窗口后自行退出。
 #[cfg(target_os = "linux")]
 fn single_instance() -> bool {
@@ -11321,7 +11460,6 @@ fn window_default_size(cx: &gpui::App) -> (f32, f32) {
 
 pub fn run() {
     let _ = crate::logging::init();
-    #[cfg(target_os = "linux")]
     if !single_instance() {
         return;
     }
@@ -11501,8 +11639,8 @@ pub fn run() {
                 }
                 let quit_view = weak.clone();
                 cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
-                    // 退出前把窗口尺寸等最后一次改动落盘
-                    let _ = quit_view.update(cx, |this, _| this.persist());
+                    // 退出前把窗口尺寸/未提交端口等最后一次改动落盘，并释放 WE 服务与壁纸子进程
+                    let _ = quit_view.update(cx, |this, _| this.prepare_exit(true));
                     #[cfg(target_os = "linux")]
                     let _ = crate::kde::restore_wallpaper();
                     std::process::exit(0);
@@ -11903,5 +12041,21 @@ mod mods_tests {
             App::filter_paste_text(Field::NumSpeed, "1.25x\n"),
             "1.25"
         );
+    }
+
+    #[test]
+    fn we_port_paste_filter_keeps_digits_only() {
+        assert_eq!(
+            App::filter_paste_text(Field::WePort, "19888abc\r\n"),
+            "19888"
+        );
+    }
+
+    #[test]
+    fn we_port_is_auto_commit_field() {
+        assert!(App::auto_commit_field(Field::WePort));
+        assert!(App::auto_commit_field(Field::NumSpeed));
+        assert!(!App::auto_commit_field(Field::HotkeyPrev));
+        assert!(!App::auto_commit_field(Field::Search));
     }
 }
