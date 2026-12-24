@@ -2,6 +2,10 @@
   <img src="icons/icon.png" alt="Aria" width="240">
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
 # Aria
 
 **Aria** -- **A**TRI **R**hythm **I**nteractive **A**nimation ~ 咏叹调
