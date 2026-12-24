@@ -188,6 +188,9 @@ pub enum Command {
     SetFlashlight { on: bool },
     /// storyboard 视频层,实时生效(不解码不画;不重载)。
     SetVideo { on: bool },
+    /// storyboard 视频解码硬件加速(`auto` / `off` / `vaapi` / `d3d11va` / `videotoolbox` / `cuda`)。
+    /// 实时生效：更新解码器配置并重置视频管道以按新模式续播。
+    SetVideoHwaccel { mode: String },
     /// 超分模式(off / fsr / anime4k-a|b|c)+ Anime4K 质量档
     /// (s/m/l/vl/ul):全实时热切换(视频链重建 + BG 图集热换)。
     #[serde(rename_all = "camelCase")]

@@ -183,6 +183,10 @@ pub struct Settings {
     /// 视频随之一并关闭——lazer ShowStoryboard 同款单开关)。
     #[serde(default = "default_on")]
     pub storyboard: bool,
+    /// storyboard 视频解码硬件加速(`auto` / `off` / `vaapi` / `d3d11va` / `videotoolbox` / `cuda`)。
+    /// 默认 `auto`：按平台自动选择，失败自动回退 CPU 解码。
+    #[serde(default = "default_video_hwaccel")]
+    pub video_hwaccel: String,
     /// 皮肤目录(lazer 已安装皮肤挂载 / stable Skins/ 下目录);None = 内置 Argon。
     #[serde(default)]
     pub skin: Option<String>,
@@ -360,6 +364,10 @@ fn default_on() -> bool {
     true
 }
 
+fn default_video_hwaccel() -> String {
+    "auto".into()
+}
+
 fn default_upscale() -> String {
     "off".into()
 }
@@ -439,6 +447,7 @@ impl Default for Settings {
             hidden: false,
             flashlight: false,
             storyboard: default_on(),
+            video_hwaccel: default_video_hwaccel(),
             skin: None,
             force_skin_colours: false,
             upscale: default_upscale(),
@@ -529,6 +538,12 @@ pub fn load_from(dir: &std::path::Path) -> Settings {
         .unwrap_or_default();
     if !matches!(s.render_mode.as_str(), "always" | "autopause" | "fs_pause" | "fs_sleep" | "off") {
         s.render_mode = default_render_mode();
+    }
+    if !matches!(
+        s.video_hwaccel.as_str(),
+        "auto" | "off" | "vaapi" | "d3d11va" | "videotoolbox" | "cuda"
+    ) {
+        s.video_hwaccel = default_video_hwaccel();
     }
     // 旧存档没有 star_max 字段(旧版只有下限过滤,新界面也从未持久化过
     // 区间):一次性清成"不过滤",避免升级后被残留的星级下限一直过滤;
@@ -757,6 +772,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.render_mode, "always", "缺字段应回落 always");
+    }
+
+    #[test]
+    fn video_hwaccel_defaults_auto_and_compat() {
+        assert_eq!(Settings::default().video_hwaccel, "auto");
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert_eq!(legacy.video_hwaccel, "auto");
+
+        for mode in ["off", "vaapi"] {
+            let mut s = Settings::default();
+            s.video_hwaccel = mode.into();
+            let json = serde_json::to_string(&s).unwrap();
+            let reread: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(reread.video_hwaccel, mode);
+        }
+
+        let dir = std::env::temp_dir().join(format!("aria-hwaccel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"video_hwaccel\":\"bogus\"}",
+        )
+        .unwrap();
+        let loaded = load_from(&dir);
+        assert_eq!(loaded.video_hwaccel, "auto");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 星级过滤默认不过滤;旧存档残留的下限一次性清掉;用户设置区间能记住。

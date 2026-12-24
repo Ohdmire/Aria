@@ -18,7 +18,7 @@ use crate::loader::{Library, LoadedWall};
 use crate::win;
 use osu_replay_render::draw::{Atlas, DrawList};
 use osu_replay_render::scene::{Assets, SceneState};
-use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer};
+use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer, VideoHwaccel};
 use osu_replay_render::surface::SurfaceRenderer;
 use osu_replay_render::{build_atlas_with_fonts, game, skin, CLEAR, FontOverrides, Fonts, StoryboardSlots};
 use std::collections::HashMap;
@@ -1390,6 +1390,8 @@ struct WallApp {
     /// storyboard / 视频层渲染开关(当前会话;由 Load 参数带入)。
     sb_enabled: bool,
     video_enabled: bool,
+    /// storyboard 视频解码硬件加速方式。
+    video_hwaccel: VideoHwaccel,
     /// BGM 淡入淡出(只作用于 BGM;换曲淡出旧曲、起播/重挂淡入)。
     fade_audio: bool,
     /// HD(Hidden)视觉(实时;场景渲染旗标)= 用户开关 | 曲目 HD mod。
@@ -1588,6 +1590,7 @@ impl WallApp {
             bg_opacity: 0.3,
             sb_enabled: true,
             video_enabled: true,
+            video_hwaccel: VideoHwaccel::Auto,
             fade_audio: true,
             hd_on: false,
             fl_on: false,
@@ -1907,6 +1910,7 @@ impl WallApp {
                     self.gameplay_hidden,
                     self.bg_opacity,
                     self.video_enabled,
+                    self.video_hwaccel,
                     self.hd_on_for(p.hidden, p.mods),
                     self.fl_on_for(p.flashlight, p.mods),
                     self.ffmpeg_bin.as_deref(),
@@ -2480,10 +2484,12 @@ impl WallApp {
             self.bg_opacity,
             self.sb_enabled,
             self.video_enabled,
+            self.video_hwaccel,
             self.hd_on,
             self.fl_on,
             self.ffmpeg_bin.as_deref(),
             self.ffprobe_bin.as_deref(),
+            self.font_overrides.as_ref(),
             self.upscale,
             start_ms,
             existing_surf,
@@ -4138,6 +4144,7 @@ fn finalize_render_gpu(
     gameplay_hidden: bool,
     bg_opacity: f32,
     video: bool,
+    video_hwaccel: VideoHwaccel,
     hd_on: bool,
     fl_on: bool,
     ffmpeg_bin: Option<&std::path::Path>,
@@ -4189,6 +4196,8 @@ fn finalize_render_gpu(
             l.arm_triggers(&storyboard::gameplay_trigger_events(game));
             l.set_video_bins(ffmpeg_bin);
             l.set_video_enabled(video);
+            l.set_video_hwaccel(video_hwaccel);
+            l.set_video_upscale(upscale, sb_slot);
             if l.prewarm_video_cancellable(
                 start_ms as f64,
                 Instant::now() + Duration::from_secs(2),
@@ -4196,7 +4205,6 @@ fn finalize_render_gpu(
             ) {
                 return Ok(GpuFinalize::Cancelled(Some(surf)));
             }
-            l.set_video_upscale(upscale, sb_slot);
             l.set_dim(bg_opacity.clamp(0.0, 1.0));
             let t0 = Instant::now();
             let n = l.prefetch_textures_cancellable(
@@ -4269,10 +4277,12 @@ fn prep_render_session(
     bg_opacity: f32,
     storyboard: bool,
     video: bool,
+    video_hwaccel: VideoHwaccel,
     hd_on: bool,
     fl_on: bool,
     ffmpeg_bin: Option<&std::path::Path>,
     ffprobe_bin: Option<&std::path::Path>,
+    font_overrides: Option<&FontOverrides>,
     upscale: osu_replay_render::UpscaleMode,
     start_ms: f32,
     existing_surf: Option<Sink>,
@@ -4293,7 +4303,7 @@ fn prep_render_session(
         scene_wh,
         storyboard,
         ffprobe_bin,
-        None,
+        font_overrides,
         atlas_max_dim,
         &|| false,
     )?
@@ -4318,6 +4328,7 @@ fn prep_render_session(
         gameplay_hidden,
         bg_opacity,
         video,
+        video_hwaccel,
         hd_on,
         fl_on,
         ffmpeg_bin,
@@ -4795,6 +4806,16 @@ impl WallApp {
                 self.video_enabled = on;
                 if let Some(sb) = &mut self.sb_layer {
                     sb.set_video_enabled(on);
+                }
+            }
+            Command::SetVideoHwaccel { mode } => {
+                let hw = VideoHwaccel::parse(&mode).unwrap_or(VideoHwaccel::Auto);
+                if hw != self.video_hwaccel {
+                    self.video_hwaccel = hw;
+                    if let Some(sb) = &mut self.sb_layer {
+                        sb.set_video_hwaccel(hw);
+                        sb.reset_video();
+                    }
                 }
             }
             Command::SetUpscale { mode, quality } => {

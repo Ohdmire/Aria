@@ -680,6 +680,7 @@ enum DropKind {
     AudioDevice,
     Upscale,
     UpscaleQuality,
+    VideoHwaccel,
     QuickMods,
     Fps,
     Diff,
@@ -2394,6 +2395,7 @@ impl App {
             ffmpeg,
             ffprobe,
             torus_dir,
+            video_hwaccel,
             log_on,
             fps,
             start_from_preview,
@@ -2430,6 +2432,7 @@ impl App {
                 s.ffmpeg.clone(),
                 s.ffprobe.clone(),
                 s.torus_dir.clone(),
+                s.video_hwaccel.clone(),
                 s.log_enabled,
                 s.fps,
                 s.start_from_preview,
@@ -2465,6 +2468,7 @@ impl App {
             json!({"cmd": "set_fade", "on": fade}),
             json!({"cmd": "set_ffmpeg_bins", "ffmpeg": ffmpeg, "ffprobe": ffprobe}),
             json!({"cmd": "set_torus_dir", "dir": torus_dir}),
+            json!({"cmd": "set_video_hwaccel", "mode": video_hwaccel}),
             json!({"cmd": "set_log", "on": log_on}),
             // 帧率必须在起播前下发:子进程默认 0(跟随刷新率)
             json!({"cmd": "set_fps", "fps": fps}),
@@ -2508,6 +2512,8 @@ impl App {
             json!({"cmd": "set_cursor_ripples", "on": s.cursor_ripples}),
             json!({"cmd": "set_cursor_size", "x": s.cursor_size}),
             json!({"cmd": "set_video", "on": s.storyboard}),
+            json!({"cmd": "set_video_hwaccel", "mode": s.video_hwaccel}),
+            json!({"cmd": "set_torus_dir", "dir": s.torus_dir}),
             json!({"cmd": "set_beatmap_hitsounds", "on": s.beatmap_hitsounds}),
             json!({"cmd": "set_fail", "on": s.fail}),
             json!({"cmd": "set_upscale", "mode": s.upscale, "quality": s.upscale_quality}),
@@ -5418,6 +5424,10 @@ impl App {
                 self.settings.upscale_quality = value;
                 self.send(json!({"cmd": "set_upscale", "mode": self.settings.upscale, "quality": self.settings.upscale_quality}));
             }
+            DropKind::VideoHwaccel => {
+                self.settings.video_hwaccel = value;
+                self.send(json!({"cmd": "set_video_hwaccel", "mode": self.settings.video_hwaccel}));
+            }
             DropKind::Fps => {
                 self.settings.fps = value.parse().unwrap_or(0);
                 self.send(json!({"cmd": "set_fps", "fps": self.settings.fps}));
@@ -8097,6 +8107,43 @@ impl App {
                 None
             })
             .child(self.toggle_row(crate::t!("settings.storyboard"), s.storyboard, "storyboard", cx))
+            .child({
+                let mut hwaccel_opts: Vec<(String, String)> = vec![
+                    ("auto".into(), crate::t!("settings.hwaccel_auto").into()),
+                    ("off".into(), crate::t!("btn.close").into()),
+                ];
+                #[cfg(target_os = "linux")]
+                {
+                    hwaccel_opts.push(("vaapi".into(), "VAAPI".into()));
+                    hwaccel_opts.push(("cuda".into(), "CUDA".into()));
+                }
+                #[cfg(windows)]
+                {
+                    hwaccel_opts.push(("d3d11va".into(), "D3D11VA".into()));
+                    hwaccel_opts.push(("cuda".into(), "CUDA".into()));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    hwaccel_opts.push(("videotoolbox".into(), "VideoToolbox".into()));
+                }
+                if !hwaccel_opts.iter().any(|(k, _)| k == &s.video_hwaccel) {
+                    let label = match s.video_hwaccel.as_str() {
+                        "vaapi" => "VAAPI",
+                        "d3d11va" => "D3D11VA",
+                        "videotoolbox" => "VideoToolbox",
+                        "cuda" => "CUDA",
+                        other => other,
+                    };
+                    hwaccel_opts.push((s.video_hwaccel.clone(), label.into()));
+                }
+                self.dropdown_row(
+                    crate::t!("settings.video_hwaccel"),
+                    DropKind::VideoHwaccel,
+                    s.video_hwaccel.clone(),
+                    hwaccel_opts,
+                    cx,
+                )
+            })
             .child(self.toggle_row("HD (Hidden)", s.hidden, "hidden", cx))
             .child(self.toggle_row("FL (Flashlight)", s.flashlight, "flashlight", cx))
             .child(self.toggle_row(crate::t!("settings.hide_gameplay"), s.gameplay_hidden, "gameplay_hidden", cx))
