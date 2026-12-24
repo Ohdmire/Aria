@@ -618,12 +618,22 @@ enum RenderMode {
 
 impl RenderMode {
     fn parse(s: &str) -> RenderMode {
-        match s {
-            "always" => RenderMode::Always,
-            "fs_pause" => RenderMode::FsPause,
-            "fs_sleep" => RenderMode::FsSleep,
-            "off" => RenderMode::Off,
-            _ => RenderMode::AutoPause,
+        #[cfg(windows)]
+        {
+            match s {
+                "always" => RenderMode::Always,
+                "fs_pause" => RenderMode::FsPause,
+                "fs_sleep" => RenderMode::FsSleep,
+                "off" => RenderMode::Off,
+                _ => RenderMode::AutoPause,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match s {
+                "off" => RenderMode::Off,
+                _ => RenderMode::Always,
+            }
         }
     }
     /// 播放器模式(恒不渲染)。
@@ -1447,6 +1457,7 @@ struct WallApp {
     /// 视频层解码与视频探测 / BGM 时长用,下次载入生效。
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
+    torus_dir: Option<String>,
     font_overrides: Option<FontOverrides>,
     /// 最近一次遮挡检测结果(含迟滞确认时间)。
     covered: bool,
@@ -1615,6 +1626,7 @@ impl WallApp {
             fs_paused: false,
             ffmpeg_bin: None,
             ffprobe_bin: None,
+            torus_dir: None,
             font_overrides: None,
             covered: false,
             covered_at: Instant::now(),
@@ -3183,6 +3195,84 @@ impl WallApp {
         }
     }
 
+    /// 字体目录热切换:重打包图集并热换纹理(保留当前背景与超分状态)。
+    fn hot_swap_fonts(&mut self) {
+        if self.surf.is_none() || self.skin.is_none() {
+            return;
+        }
+        let max_dim = self.atlas_limit();
+        let sb_replaces = self.scene.as_ref().is_some_and(|s| s.sb_replaces_bg);
+        let bg_name = self.game.as_ref().and_then(|g| g.map_background.clone());
+        let want_bg = !sb_replaces && bg_name.is_some();
+        let source = self.source.clone();
+        let upscale = self.upscale;
+        let scene_size = self.scene_size;
+        let (device, queue) = {
+            let surf = self.surf.as_ref().unwrap();
+            (surf.device().clone(), surf.queue().clone())
+        };
+        let bg_image = if want_bg {
+            bg_name
+                .as_deref()
+                .and_then(|name| match source.as_ref() {
+                    Some(MapSource::Path { map_path }) => {
+                        let cand = map_path
+                            .parent()
+                            .map(|d| d.join(name))
+                            .unwrap_or_else(|| PathBuf::from(name));
+                        cand.is_file().then_some(cand)
+                    }
+                    Some(MapSource::Virtual { files, .. }) => files.resolve(name),
+                    None => None,
+                })
+                .and_then(|cand| osu_replay_render::decode_image_file(&cand).ok())
+                .and_then(|img| {
+                    if upscale != osu_replay_render::UpscaleMode::Off {
+                        osu_replay_render::upscale_bg(&device, &queue, Some(img), upscale, scene_size)
+                    } else {
+                        Some(img)
+                    }
+                })
+        } else {
+            None
+        };
+        if want_bg && bg_image.is_none() && self.scene.as_ref().is_some_and(|s| s.has_bg) {
+            log::warn!("字体热切换中止:背景图重新解码失败");
+            return;
+        }
+        let (w, h) = scene_size;
+        let sb_slot = (w.max(1) & !1, h.max(1) & !1);
+        let slots = self.sb_layer.is_some().then(|| StoryboardSlots {
+            width: sb_slot.0,
+            height: sb_slot.1,
+            foreground: self.scene.as_ref().is_some_and(|s| s.storyboard_fg),
+        });
+        let (mut atlas, fonts) = {
+            let skin = self.skin.as_mut().unwrap();
+            build_atlas_with_fonts(
+                bg_image,
+                Some(w as f32 / h.max(1) as f32),
+                None,
+                skin,
+                max_dim,
+                slots,
+                self.font_overrides.as_ref(),
+            )
+        };
+        log::info!(
+            "字体热换({}): 图集重打包 {}x{}",
+            self.torus_dir.as_deref().unwrap_or("Exo 2"),
+            atlas.width,
+            atlas.height
+        );
+        if let Some(surf) = &mut self.surf {
+            surf.set_atlas(&atlas);
+        }
+        atlas.release_cpu_copy();
+        self.atlas = Some(atlas);
+        self.fonts = Some(fonts);
+    }
+
     fn reswap_hitsounds(&mut self) {
         if self.hs_slots.is_empty() {
             return;
@@ -4713,8 +4803,16 @@ impl WallApp {
                 }
             }
             Command::SetTorusDir { dir } => {
-                self.font_overrides = match dir {
-                    Some(p) if !p.trim().is_empty() => match FontOverrides::from_dir(Path::new(&p)) {
+                let norm = dir.and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                });
+                if norm == self.torus_dir {
+                    return;
+                }
+                self.torus_dir = norm.clone();
+                self.font_overrides = match norm {
+                    Some(p) => match FontOverrides::from_dir(Path::new(&p)) {
                         Ok(f) => {
                             log::info!("已加载自定义 Torus 字体: {} ({})", p, f.summary());
                             Some(f)
@@ -4724,8 +4822,10 @@ impl WallApp {
                             None
                         }
                     },
-                    _ => None,
+                    None => None,
                 };
+                self.hot_swap_fonts();
+                self.clock.note_stall();
             }
             Command::SetCursor { on } => {
                 self.cursor_on = on;

@@ -536,7 +536,14 @@ pub fn load_from(dir: &std::path::Path) -> Settings {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if !matches!(s.render_mode.as_str(), "always" | "autopause" | "fs_pause" | "fs_sleep" | "off") {
+    #[cfg(windows)]
+    let render_mode_ok = matches!(
+        s.render_mode.as_str(),
+        "always" | "autopause" | "fs_pause" | "fs_sleep" | "off"
+    );
+    #[cfg(not(windows))]
+    let render_mode_ok = matches!(s.render_mode.as_str(), "always" | "off");
+    if !render_mode_ok {
         s.render_mode = default_render_mode();
     }
     if !matches!(
@@ -772,6 +779,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.render_mode, "always", "缺字段应回落 always");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn render_mode_linux_excludes_cover_modes() {
+        let dir = std::env::temp_dir().join(format!("aria-render-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in ["autopause", "fs_pause", "fs_sleep"] {
+            std::fs::write(
+                dir.join("settings.json"),
+                format!(
+                    "{{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"render_mode\":\"{mode}\"}}"
+                ),
+            )
+            .unwrap();
+            assert_eq!(load_from(&dir).render_mode, "always");
+        }
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"render_mode\":\"off\"}",
+        )
+        .unwrap();
+        assert_eq!(load_from(&dir).render_mode, "off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

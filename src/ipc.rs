@@ -220,7 +220,7 @@ pub enum Command {
     /// 手动指定的 ffmpeg/ffprobe 完整路径(None = PATH 查找);下次载入生效。
     #[serde(rename_all = "camelCase")]
     SetFfmpegBins { ffmpeg: Option<String>, ffprobe: Option<String> },
-    /// 可选用户本地 Torus 字体目录(None = 内置 Exo 2);设置后下次图集打包生效。
+    /// 可选用户本地 Torus 字体目录(None = 内置 Exo 2);有渲染会话时立即热换图集。
     SetTorusDir { dir: Option<String> },
     /// 内部命令:壁纸窗口被外部销毁后,延迟重挂桌面并恢复播放(父进程不发)。
     #[serde(skip_deserializing)]

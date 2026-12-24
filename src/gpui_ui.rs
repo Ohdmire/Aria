@@ -327,6 +327,7 @@ enum Field {
     StableDir,
     Ffmpeg,
     Ffprobe,
+    TorusDir,
     Skin,
     /// 全局快捷键的三条组合键文本(Windows `RegisterHotKey`;其它平台只保存不注册)。
     HotkeyPrev,
@@ -1232,6 +1233,8 @@ struct App {
     probe_realm: Option<std::path::PathBuf>,
     probe_ffmpeg: Option<std::path::PathBuf>,
     probe_ffprobe: Option<std::path::PathBuf>,
+    probe_torus_ok: bool,
+    probe_torus_err: Option<String>,
 }
 
 /// 播放条上的传输图标:纯路径绘制,不依赖字体字形,也不是 emoji。
@@ -1415,6 +1418,7 @@ impl App {
             Field::StableDir,
             Field::Ffmpeg,
             Field::Ffprobe,
+            Field::TorusDir,
             Field::Skin,
             // 快捷键的三行也要有焦点句柄,否则点进去收不到按键(录不进去)
             Field::HotkeyPrev,
@@ -1541,6 +1545,8 @@ impl App {
             probe_realm: None,
             probe_ffmpeg: None,
             probe_ffprobe: None,
+            probe_torus_ok: true,
+            probe_torus_err: None,
         };
         app.refresh_probes();
         sync_close_mode(&app.settings);
@@ -2344,6 +2350,7 @@ impl App {
         self.star_max = self.settings.star_max.unwrap_or(0.0);
         self.star_draft = (0.0, 0.0);
         self.sb_only = self.settings.sb_only;
+        self.refresh_torus_probe();
         self.open_menu = None;
         self.close_remember = false;
         self.reset_confirm = false;
@@ -3130,8 +3137,11 @@ impl App {
                 };
             }
             "render_mode" => {
-                // 与设置页下拉同序(Always → AutoPause → FsPause → FsSleep → Off)
-                let order = ["always", "autopause", "fs_pause", "fs_sleep", "off"];
+                // 与设置页下拉同序(Windows: 五项;非 Windows 仅 Always / Off)
+                #[cfg(windows)]
+                let order: &[&str] = &["always", "autopause", "fs_pause", "fs_sleep", "off"];
+                #[cfg(not(windows))]
+                let order: &[&str] = &["always", "off"];
                 let i = order.iter().position(|v| *v == self.settings.render_mode).unwrap_or(0);
                 self.settings.render_mode = order[(i + 1) % order.len()].to_string();
                 self.send(json!({"cmd": "set_render_mode", "mode": self.settings.render_mode}));
@@ -3503,6 +3513,7 @@ impl App {
             Field::StableDir => self.settings.stable_dir.clone().unwrap_or_default(),
             Field::Ffmpeg => self.settings.ffmpeg.clone().unwrap_or_default(),
             Field::Ffprobe => self.settings.ffprobe.clone().unwrap_or_default(),
+            Field::TorusDir => self.settings.torus_dir.clone().unwrap_or_default(),
             Field::Skin => self.settings.skin.clone().unwrap_or_default(),
             Field::HotkeyPrev => self.settings.hotkey_prev.clone().unwrap_or_default(),
             Field::HotkeyToggle => self.settings.hotkey_toggle.clone().unwrap_or_default(),
@@ -3706,6 +3717,14 @@ impl App {
             Field::Ffprobe => {
                 self.settings.ffprobe = opt(text);
                 self.send(json!({"cmd": "set_ffmpeg_bins", "ffmpeg": self.settings.ffmpeg, "ffprobe": self.settings.ffprobe}));
+            }
+            Field::TorusDir => {
+                self.settings.torus_dir = opt(text);
+                self.refresh_torus_probe();
+                if let Some(err) = self.probe_torus_err.clone() {
+                    self.toast(crate::tf!("fmt.torus_invalid", err = err));
+                }
+                self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
             }
             Field::Skin => self.settings.skin = opt(text),
             // 快捷键:三条文本一起重新注册(空 = 不绑定);规范化后的文本写回
@@ -4063,6 +4082,14 @@ impl App {
                 Field::Ffprobe => {
                     self.settings.ffprobe = Some(text);
                     self.send(json!({"cmd": "set_ffmpeg_bins", "ffmpeg": self.settings.ffmpeg, "ffprobe": self.settings.ffprobe}));
+                }
+                Field::TorusDir => {
+                    self.settings.torus_dir = Some(text);
+                    self.refresh_torus_probe();
+                    if let Some(err) = self.probe_torus_err.clone() {
+                        self.toast(crate::tf!("fmt.torus_invalid", err = err));
+                    }
+                    self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
                 }
                 _ => {}
             }
@@ -8043,20 +8070,26 @@ impl App {
                     ),
             )
             .child(section(crate::t!("section.display")))
-            .child(self.dropdown_row(
-                crate::t!("settings.render_mode"),
-                DropKind::RenderMode,
-                s.render_mode.clone(),
-                vec![
-                    // 与 Tauri 版 ui/index.html 的 #render-mode 同五项、同文案
+            .child({
+                let mut render_opts: Vec<(String, String)> = vec![
                     ("always".into(), crate::t!("settings.render_always").into()),
-                    ("autopause".into(), crate::t!("settings.render_autopause").into()),
-                    ("fs_pause".into(), crate::t!("settings.render_fs_pause").into()),
-                    ("fs_sleep".into(), crate::t!("settings.render_fs_sleep").into()),
-                    ("off".into(), crate::t!("settings.render_off").into()),
-                ],
-                cx,
-            ))
+                ];
+                #[cfg(windows)]
+                {
+                    // 全屏遮挡检测仅在 Windows 上可用
+                    render_opts.push(("autopause".into(), crate::t!("settings.render_autopause").into()));
+                    render_opts.push(("fs_pause".into(), crate::t!("settings.render_fs_pause").into()));
+                    render_opts.push(("fs_sleep".into(), crate::t!("settings.render_fs_sleep").into()));
+                }
+                render_opts.push(("off".into(), crate::t!("settings.render_off").into()));
+                self.dropdown_row(
+                    crate::t!("settings.render_mode"),
+                    DropKind::RenderMode,
+                    s.render_mode.clone(),
+                    render_opts,
+                    cx,
+                )
+            })
             // 帧率属于画面渲染,放在画面组靠前位置
             .child(self.dropdown_row(
                 crate::t!("settings.fps"),
@@ -8218,6 +8251,7 @@ impl App {
                         cx.notify();
                     })),
             )
+            .child(self.path_row(crate::t!("settings.torus_dir"), Field::TorusDir, s.torus_dir.clone(), cx))
             .child(
                 div()
                     .flex()
@@ -8326,6 +8360,7 @@ impl App {
         let start = match field {
             Field::LazerDir => self.settings.lazer_dir.clone(),
             Field::StableDir => self.settings.stable_dir.clone(),
+            Field::TorusDir => self.settings.torus_dir.clone(),
             _ => None,
         }
         .map(PathBuf::from)
@@ -8391,6 +8426,32 @@ impl App {
         self.probe_realm = crate::lazer::realm_path();
         self.probe_ffmpeg = Self::which_in_path("ffmpeg");
         self.probe_ffprobe = Self::which_in_path("ffprobe");
+        self.refresh_torus_probe();
+    }
+
+    fn refresh_torus_probe(&mut self) {
+        match self
+            .settings
+            .torus_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => {
+                self.probe_torus_ok = true;
+                self.probe_torus_err = None;
+            }
+            Some(dir) => match osu_replay_render::FontOverrides::from_dir(Path::new(dir)) {
+                Ok(_) => {
+                    self.probe_torus_ok = true;
+                    self.probe_torus_err = None;
+                }
+                Err(e) => {
+                    self.probe_torus_ok = false;
+                    self.probe_torus_err = Some(e);
+                }
+            },
+        }
     }
 
     fn path_ok(&self, field: Field, v: &Option<String>) -> bool {
@@ -8406,6 +8467,7 @@ impl App {
                 .as_deref()
                 .map(|p| Path::new(p).is_file())
                 .unwrap_or_else(|| self.probe_ffprobe.is_some()),
+            Field::TorusDir => self.probe_torus_ok,
             _ => true,
         }
     }
@@ -8799,7 +8861,20 @@ impl App {
             _ => None,
         });
         let is_default = value.is_none();
-        let shown = effective.clone().unwrap_or_else(|| crate::t!("field.not_found").to_string());
+        let shown = effective.clone().unwrap_or_else(|| {
+            if field == Field::TorusDir {
+                crate::t!("settings.torus_builtin").to_string()
+            } else {
+                crate::t!("field.not_found").to_string()
+            }
+        });
+        let sub_hint: Option<(&'static str, u32)> = if field == Field::TorusDir && !ok {
+            Some((crate::t!("settings.torus_fallback"), 0xe06060))
+        } else if is_default && field != Field::TorusDir {
+            Some((crate::t!("field.auto_detect"), pal().dim))
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_row()
@@ -8830,11 +8905,7 @@ impl App {
                             .text_color(if ok { rgb(pal().text) } else { rgb(0xe06060) })
                             .child(shown),
                     )
-                    .children(if is_default {
-                        Some(div().text_xs().text_color(rgb(pal().dim)).child(crate::t!("field.auto_detect")))
-                    } else {
-                        None
-                    }),
+                    .children(sub_hint.map(|(txt, col)| div().text_xs().text_color(rgb(col)).child(txt))),
             )
             // 四行按钮同标签、同调用点:必须带 field 当 key,否则只有第一行能点
             .child(self.small_btn_keyed(crate::t!("btn.browse"), format!("{field:?}"), None, cx, move |this, _| this.browse(field)))
@@ -8844,10 +8915,17 @@ impl App {
                     Field::StableDir => this.settings.stable_dir = None,
                     Field::Ffmpeg => this.settings.ffmpeg = None,
                     Field::Ffprobe => this.settings.ffprobe = None,
+                    Field::TorusDir => {
+                        this.settings.torus_dir = None;
+                        this.refresh_torus_probe();
+                    }
                     _ => {}
                 }
                 match field {
                     Field::LazerDir | Field::StableDir => this.spawn_library_load(),
+                    Field::TorusDir => {
+                        this.send(json!({"cmd": "set_torus_dir", "dir": serde_json::Value::Null}));
+                    }
                     _ => {
                         this.send(json!({"cmd": "set_ffmpeg_bins",
                             "ffmpeg": this.settings.ffmpeg,
