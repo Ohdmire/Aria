@@ -39,6 +39,10 @@ pub struct VisualMods {
 impl VisualMods {
     pub const MOD_HD: u32 = 1 << 3;
     pub const MOD_FL: u32 = 1 << 10;
+    /// Aria 扩展位（osu!lazer 纯视觉 Mod，无 osu! legacy 位；`load_autoplay` 会按 legacy 掩码过滤）。
+    pub const MOD_TC: u32 = 1 << 25;
+    pub const MOD_BL: u32 = 1 << 26;
+    pub const MOD_NS: u32 = 1 << 27;
 
     /// 规范化冲突组合（例如读取到异常存档时保证不会同时启用互斥项）。
     pub fn normalize(mut self) -> Self {
@@ -95,25 +99,30 @@ impl VisualMods {
         self.normalize()
     }
 
-    /// 合并全局强制视觉 Mods 与曲目自身的 legacy mod 位（HD / FL）。
+    /// 合并全局强制视觉 Mods 与曲目自身的 mod 位（HD / TC / FL / BL / NS）。
     /// 全局强制开启的视觉 mod 优先于与其冲突的曲目 mod。
     pub fn resolve_with_track(self, track_mods: u32) -> Self {
         let forced = self.normalize();
         let track_hd = track_mods & Self::MOD_HD != 0;
+        let track_tc = track_mods & Self::MOD_TC != 0 && !track_hd;
         let track_fl = track_mods & Self::MOD_FL != 0;
+        let track_bl = track_mods & Self::MOD_BL != 0 && !track_fl;
+        let track_ns = track_mods & Self::MOD_NS != 0;
         VisualMods {
             hidden: forced.hidden || (track_hd && !forced.traceable),
-            traceable: forced.traceable,
+            traceable: forced.traceable || (track_tc && !forced.hidden),
             flashlight: forced.flashlight || (track_fl && !forced.blinds),
-            blinds: forced.blinds,
-            no_scope: forced.no_scope,
+            blinds: forced.blinds || (track_bl && !forced.flashlight),
+            no_scope: forced.no_scope || track_ns,
         }
     }
 }
 
-/// 规范化 osu! legacy mod 位，清除互斥组合：
+/// 规范化 osu! legacy mod 位及 Aria 视觉扩展位，清除互斥组合：
 /// - `HR (1<<4)` 与 `EZ (1<<1)` 互斥（保留 HR）
 /// - `NC (1<<9)` / `DT (1<<6)` / `HT (1<<8)` 三选一（优先 NC，其次 DT）
+/// - `HD (1<<3)` 与 `TC (1<<25)` 互斥（保留 HD）
+/// - `FL (1<<10)` 与 `BL (1<<26)` 互斥（保留 FL）
 pub fn normalize_legacy_mods(mut bits: u32) -> u32 {
     const EZ: u32 = 1 << 1;
     const HR: u32 = 1 << 4;
@@ -127,6 +136,12 @@ pub fn normalize_legacy_mods(mut bits: u32) -> u32 {
         bits &= !(DT | HT);
     } else if bits & DT != 0 {
         bits &= !HT;
+    }
+    if bits & VisualMods::MOD_HD != 0 {
+        bits &= !VisualMods::MOD_TC;
+    }
+    if bits & VisualMods::MOD_FL != 0 {
+        bits &= !VisualMods::MOD_BL;
     }
     bits
 }
@@ -890,6 +905,21 @@ mod tests {
         };
         let eff = forced.resolve_with_track(VisualMods::MOD_HD | VisualMods::MOD_FL);
         assert!(!eff.hidden && eff.traceable && eff.flashlight && !eff.blinds && eff.no_scope);
+
+        // 曲目自带 TC / BL / NS 在无全局冲突强制项时生效
+        let eff = VisualMods::default()
+            .resolve_with_track(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS);
+        assert!(!eff.hidden && eff.traceable && !eff.flashlight && eff.blinds && eff.no_scope);
+
+        // 全局强制 HD 覆盖曲目自带 TC；全局强制 FL 覆盖曲目自带 BL
+        let forced_hd_fl = VisualMods {
+            hidden: true,
+            flashlight: true,
+            ..Default::default()
+        };
+        let eff = forced_hd_fl
+            .resolve_with_track(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS);
+        assert!(eff.hidden && !eff.traceable && eff.flashlight && !eff.blinds && eff.no_scope);
     }
 
     #[test]
@@ -925,6 +955,18 @@ mod tests {
         assert_eq!(s.quick_mods, 16 | 512);
         assert_eq!(s.playlist[0].mods, 16 | 512);
         assert_eq!(normalize_legacy_mods(64 | 256), 64);
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_HD | VisualMods::MOD_TC),
+            VisualMods::MOD_HD
+        );
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_FL | VisualMods::MOD_BL),
+            VisualMods::MOD_FL
+        );
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS),
+            VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

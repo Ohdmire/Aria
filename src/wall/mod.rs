@@ -3860,7 +3860,8 @@ fn run_load_worker(
     }
 
     log::info!("[load] 解析谱面: {}", basename_of(&p.path));
-    let hidden = p.visual_mods.resolve_with_track(p.mods).hidden;
+    let eff_visual = p.visual_mods.resolve_with_track(p.mods);
+    let hidden = eff_visual.hidden;
     let mut game_data = match &source {
         MapSource::Path { map_path } => {
             game::load_autoplay(&map_path.to_string_lossy(), p.mods, hidden, pp_display)
@@ -3870,6 +3871,10 @@ fn run_load_worker(
         }
     }
     .map_err(|e| format!("解析谱面失败: {e}"))?;
+    game_data.traceable = eff_visual.traceable;
+    game_data.lazer_mods.traceable = eff_visual.traceable;
+    game_data.lazer_mods.blinds = eff_visual.blinds;
+    game_data.lazer_mods.no_scope = eff_visual.no_scope;
     if cancelled() {
         return Ok(None);
     }

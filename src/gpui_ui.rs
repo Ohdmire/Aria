@@ -1051,18 +1051,37 @@ fn drag_edge_scroll_delta(pointer_y: f32, list_top: f32, view_h: f32, dt: f32) -
     0.0
 }
 
-/// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一),再点同一位取消。
-/// 位值与 osu! legacy 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512, FL=1024。
+const MOD_CHOICES: [(&str, u32); 10] = [
+    ("HD", crate::settings::VisualMods::MOD_HD),
+    ("TC", crate::settings::VisualMods::MOD_TC),
+    ("HR", 16),
+    ("EZ", 2),
+    ("DT", 64),
+    ("HT", 256),
+    ("NC", 512),
+    ("FL", crate::settings::VisualMods::MOD_FL),
+    ("BL", crate::settings::VisualMods::MOD_BL),
+    ("NS", crate::settings::VisualMods::MOD_NS),
+];
+
+/// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一;HD↔TC;FL↔BL),再点同一位取消。
+/// legacy 位值与 osu! 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512, FL=1024;
+/// lazer 纯视觉扩展位:TC=1<<25, BL=1<<26, NS=1<<27。
 fn toggle_mod(bits: u32, bit: u32) -> u32 {
+    use crate::settings::VisualMods;
     if bits & bit != 0 {
         return bits & !bit;
     }
     let exclusive: u32 = match bit {
-        16 => 2,         // HR 关 EZ
-        2 => 16,         // EZ 关 HR
-        64 => 256 | 512, // DT 关 HT/NC
-        256 => 64 | 512, // HT 关 DT/NC
-        512 => 64 | 256, // NC 关 DT/HT
+        16 => 2,                                  // HR 关 EZ
+        2 => 16,                                  // EZ 关 HR
+        64 => 256 | 512,                          // DT 关 HT/NC
+        256 => 64 | 512,                          // HT 关 DT/NC
+        512 => 64 | 256,                          // NC 关 DT/HT
+        VisualMods::MOD_HD => VisualMods::MOD_TC, // HD 关 TC
+        VisualMods::MOD_TC => VisualMods::MOD_HD, // TC 关 HD
+        VisualMods::MOD_FL => VisualMods::MOD_BL, // FL 关 BL
+        VisualMods::MOD_BL => VisualMods::MOD_FL, // BL 关 FL
         _ => 0,
     };
     (bits & !exclusive) | bit
@@ -3286,7 +3305,20 @@ impl App {
                 };
             }
             "quick_mods" => {
-                const MODS: [u32; 8] = [0, 8, 16, 2, 64, 256, 512, 1024];
+                use crate::settings::VisualMods;
+                const MODS: [u32; 11] = [
+                    0,
+                    VisualMods::MOD_HD,
+                    VisualMods::MOD_TC,
+                    16,
+                    2,
+                    64,
+                    256,
+                    512,
+                    VisualMods::MOD_FL,
+                    VisualMods::MOD_BL,
+                    VisualMods::MOD_NS,
+                ];
                 let i = MODS.iter().position(|v| *v == self.settings.quick_mods).unwrap_or(0);
                 self.settings.quick_mods = MODS[(i + 1) % MODS.len()];
             }
@@ -4501,8 +4533,11 @@ fn tri_value(key: &str) -> Option<bool> {
 }
 
 fn mods_label(bits: u32) -> String {
-    let names = [(8u32, "HD"), (16, "HR"), (2, "EZ"), (64, "DT"), (256, "HT"), (512, "NC"), (1024, "FL")];
-    let on: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
+    let on: Vec<&str> = MOD_CHOICES
+        .iter()
+        .filter(|(_, b)| bits & b != 0)
+        .map(|(n, _)| *n)
+        .collect();
     if on.is_empty() { crate::t!("label.none").to_string() } else { on.join("+") }
 }
 
@@ -9851,18 +9886,9 @@ impl App {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1()
-                            .children([
-                                ("HD", 8u32),
-                                ("HR", 16),
-                                ("EZ", 2),
-                                ("DT", 64),
-                                ("HT", 256),
-                                ("NC", 512),
-                                ("FL", 1024),
-                            ]
-                            .into_iter()
-                            .map(|(l, b)| chip(l, b, cx))),
+                            .children(MOD_CHOICES.into_iter().map(|(l, b)| chip(l, b, cx))),
                     )
                     .children(if show_diff {
                         let diff = dlg.batch_diff;
@@ -10194,14 +10220,9 @@ impl App {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .gap_2()
-                                    .child(chip("HD", 8, cx))
-                                    .child(chip("HR", 16, cx))
-                                    .child(chip("EZ", 2, cx))
-                                    .child(chip("DT", 64, cx))
-                                    .child(chip("HT", 256, cx))
-                                    .child(chip("NC", 512, cx))
-                                    .child(chip("FL", 1024, cx)),
+                                    .children(MOD_CHOICES.into_iter().map(|(l, b)| chip(l, b, cx))),
                             ),
                     )
                     .child(
@@ -11881,9 +11902,10 @@ mod mods_tests {
         assert!((after_dt - 30.8).abs() < 1e-6);
     }
 
-    /// 导入/快速选项的 mods 互斥:HR↔EZ、DT/HT/NC 三选一,再点取消。
+    /// 导入/快速选项的 mods 互斥:HR↔EZ、DT/HT/NC 三选一、HD↔TC、FL↔BL,再点取消。
     #[test]
     fn mods_toggle_enforces_exclusive_groups() {
+        use crate::settings::VisualMods;
         // HR 与 EZ 互斥
         assert_eq!(toggle_mod(2, 16), 16, "开 HR 关 EZ");
         assert_eq!(toggle_mod(16, 2), 2, "开 EZ 关 HR");
@@ -11891,6 +11913,17 @@ mod mods_tests {
         assert_eq!(toggle_mod(256, 64), 64, "开 DT 关 HT");
         assert_eq!(toggle_mod(64, 512), 512, "开 NC 关 DT");
         assert_eq!(toggle_mod(64 | 256, 512), 512, "开 NC 关 DT+HT");
+        // HD 与 TC 互斥
+        assert_eq!(toggle_mod(VisualMods::MOD_HD, VisualMods::MOD_TC), VisualMods::MOD_TC, "开 TC 关 HD");
+        assert_eq!(toggle_mod(VisualMods::MOD_TC, VisualMods::MOD_HD), VisualMods::MOD_HD, "开 HD 关 TC");
+        // FL 与 BL 互斥
+        assert_eq!(toggle_mod(VisualMods::MOD_FL, VisualMods::MOD_BL), VisualMods::MOD_BL, "开 BL 关 FL");
+        assert_eq!(toggle_mod(VisualMods::MOD_BL, VisualMods::MOD_FL), VisualMods::MOD_FL, "开 FL 关 BL");
+        // NS 与以上均可共存
+        assert_eq!(
+            toggle_mod(VisualMods::MOD_TC | VisualMods::MOD_BL, VisualMods::MOD_NS),
+            VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS
+        );
         // 再点同一位取消
         assert_eq!(toggle_mod(8, 8), 0);
         // 不同组不互相影响(HD/FL 可与 HR/DT/NC 共存)
@@ -11901,6 +11934,10 @@ mod mods_tests {
         assert_eq!(toggle_mod(8 | 512, 1024), 8 | 512 | 1024);
         assert_eq!(mods_label(1024), "FL");
         assert_eq!(mods_label(8 | 1024), "HD+FL");
+        assert_eq!(
+            mods_label(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS),
+            "TC+BL+NS"
+        );
     }
 
     #[test]
