@@ -1949,8 +1949,11 @@ impl App {
             "mods": mods,
             "skin": skin,
             "force_colours": self.settings.force_skin_colours,
-            "hidden": self.settings.hidden,
-            "flashlight": self.settings.flashlight,
+            "hidden": self.settings.visual_mods.hidden,
+            "traceable": self.settings.visual_mods.traceable,
+            "flashlight": self.settings.visual_mods.flashlight,
+            "blinds": self.settings.visual_mods.blinds,
+            "no_scope": self.settings.visual_mods.no_scope,
             "fail": self.settings.fail,
             "loop_playback": self.settings.play_mode == crate::playlist::PlayMode::SingleLoop,
             "beatmap_hitsounds": eff.beatmap_hitsounds,
@@ -2446,6 +2449,14 @@ impl App {
             )
         };
         let cmds = [
+            json!({
+                "cmd": "set_visual_mods",
+                "hidden": self.settings.visual_mods.hidden,
+                "traceable": self.settings.visual_mods.traceable,
+                "flashlight": self.settings.visual_mods.flashlight,
+                "blinds": self.settings.visual_mods.blinds,
+                "no_scope": self.settings.visual_mods.no_scope,
+            }),
             json!({"cmd": "set_volume", "v": volume}),
             json!({"cmd": "set_hits_volume", "v": hits_volume}),
             json!({"cmd": "set_hud", "on": hud}),
@@ -2498,8 +2509,14 @@ impl App {
             json!({"cmd": "set_bg_opacity", "v": s.bg_opacity}),
             json!({"cmd": "set_snaking_in", "on": s.snaking_in}),
             json!({"cmd": "set_snaking_out", "on": s.snaking_out}),
-            json!({"cmd": "set_hidden", "on": s.hidden}),
-            json!({"cmd": "set_flashlight", "on": s.flashlight}),
+            json!({
+                "cmd": "set_visual_mods",
+                "hidden": s.visual_mods.hidden,
+                "traceable": s.visual_mods.traceable,
+                "flashlight": s.visual_mods.flashlight,
+                "blinds": s.visual_mods.blinds,
+                "no_scope": s.visual_mods.no_scope,
+            }),
             json!({"cmd": "set_hud", "on": s.hud}),
             json!({"cmd": "set_pp", "on": s.pp}),
             json!({"cmd": "set_bpm", "on": s.bpm}),
@@ -2536,6 +2553,24 @@ impl App {
             self.send(c);
         }
         self.send_monitor();
+    }
+
+    fn send_visual_mods(&mut self) {
+        let v = self.settings.visual_mods;
+        self.send(json!({
+            "cmd": "set_visual_mods",
+            "hidden": v.hidden,
+            "traceable": v.traceable,
+            "flashlight": v.flashlight,
+            "blinds": v.blinds,
+            "no_scope": v.no_scope,
+        }));
+    }
+
+    fn toggle_visual_mod(&mut self, kind: crate::settings::VisualModKind) {
+        self.settings.visual_mods = self.settings.visual_mods.toggle(kind);
+        self.send_visual_mods();
+        self.persist();
     }
 
     fn save_queue(&mut self) {
@@ -3074,14 +3109,6 @@ impl App {
                 self.settings.log_enabled = !self.settings.log_enabled;
                 crate::logging::set_enabled(self.settings.log_enabled);
                 self.send(json!({"cmd": "set_log", "on": self.settings.log_enabled}));
-            }
-            "hidden" => {
-                self.settings.hidden = !self.settings.hidden;
-                self.send(json!({"cmd": "set_hidden", "on": self.settings.hidden}));
-            }
-            "flashlight" => {
-                self.settings.flashlight = !self.settings.flashlight;
-                self.send(json!({"cmd": "set_flashlight", "on": self.settings.flashlight}));
             }
             "fail" => {
                 self.settings.fail = !self.settings.fail;
@@ -8177,8 +8204,53 @@ impl App {
                     cx,
                 )
             })
-            .child(self.toggle_row("HD (Hidden)", s.hidden, "hidden", cx))
-            .child(self.toggle_row("FL (Flashlight)", s.flashlight, "flashlight", cx))
+            .child({
+                use crate::settings::VisualModKind;
+                let vm = s.visual_mods;
+                let chip = |label: &'static str, kind: VisualModKind, cx: &mut Context<Self>| {
+                    let on = vm.is_on(kind);
+                    div()
+                        .id(gpui::ElementId::Name(format!("vm-{label}").into()))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgb(pal().ctl_hover)))
+                        .bg(if on { rgb(pal().accent) } else { rgb(pal().ctl) })
+                        .text_color(if on { rgb(0xffffff) } else { rgb(pal().text) })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.toggle_visual_mod(kind);
+                            cx.notify();
+                        }))
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(pal().line2))
+                    .text_sm()
+                    .child(crate::t!("settings.visual_mods"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(chip("HD", VisualModKind::Hidden, cx))
+                            .child(chip("TC", VisualModKind::Traceable, cx))
+                            .child(chip("FL", VisualModKind::Flashlight, cx))
+                            .child(chip("BL", VisualModKind::Blinds, cx))
+                            .child(chip("NS", VisualModKind::NoScope, cx)),
+                    )
+            })
             .child(self.toggle_row(crate::t!("settings.hide_gameplay"), s.gameplay_hidden, "gameplay_hidden", cx))
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))

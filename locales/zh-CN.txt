@@ -241,6 +241,7 @@ settings.unicode = 以 Unicode 显示
 settings.upscale = 超分
 settings.upscale_quality = 超分质量
 settings.video_hwaccel = 视频硬件解码
+settings.visual_mods = 强制视觉 Mods
 sort.added = 按导入时间
 sort.artist = 按作者
 sort.asc = 升序 ↑

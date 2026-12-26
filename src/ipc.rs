@@ -47,8 +47,7 @@ pub enum Command {
     /// `skin`:皮肤目录(lazer 已安装挂载 / stable Skins/ 目录;
     /// None = 内置 Argon)。
     /// `force_colours`:皮肤 combo 颜色强制覆盖谱面 [Colours]。
-    /// `hidden`:HD(Hidden)视觉,加载期生效。
-    /// `flashlight`:FL(Flashlight)视觉,可实时热切换。
+    /// `hidden`/`traceable`/`flashlight`/`blinds`/`no_scope`:全局强制开启的纯视觉 Mods,实时可热切换。
     /// `mods`:osu! legacy mod 位(壁纸可选 HD/HR/EZ/DT/HT/NC/FL)。难度类
     /// (HR/EZ)改判定难度并镜像 playfield,速率类(DT/HT/NC)按 rate
     /// 加速整个会话(NC 额外保留 BGM 升调),HD/FL 为视觉。
@@ -77,7 +76,13 @@ pub enum Command {
             #[serde(default)]
             hidden: bool,
             #[serde(default)]
+            traceable: bool,
+            #[serde(default)]
             flashlight: bool,
+            #[serde(default)]
+            blinds: bool,
+            #[serde(default)]
+            no_scope: bool,
             #[serde(default)]
             mods: u32,
             #[serde(default = "default_on")]
@@ -182,6 +187,19 @@ pub enum Command {
     SetGameplayHidden { on: bool },
     /// 背景亮度(0.0–1.0,实时生效;仅在有谱面背景时可见)。
     SetBgOpacity { v: f32 },
+    /// 全局强制视觉 Mods(HD/TC/FL/BL/NS),实时生效并自动处理冲突。
+    SetVisualMods {
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        traceable: bool,
+        #[serde(default)]
+        flashlight: bool,
+        #[serde(default)]
+        blinds: bool,
+        #[serde(default)]
+        no_scope: bool,
+    },
     /// HD(Hidden)视觉,实时生效(纯渲染旗标,不重载)。
     SetHidden { on: bool },
     /// FL(Flashlight)视觉,实时生效(纯渲染旗标,不重载)。

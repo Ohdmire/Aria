@@ -241,6 +241,7 @@ settings.unicode = Show Unicode names
 settings.upscale = Upscale
 settings.upscale_quality = Upscale quality
 settings.video_hwaccel = Video hardware decode
+settings.visual_mods = Force visual mods
 sort.added = Date added
 sort.artist = Artist
 sort.asc = Ascending ↑
