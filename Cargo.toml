@@ -97,6 +97,11 @@ wgpu-types = "31.0.1"
 
 [patch.crates-io]
 gpui-tray = { path = "vendor/gpui-tray" }
+# gpu-allocator 0.28.0 声明 windows = ">=0.53, <=0.62"，而 gpui 的可选依赖 zed-scap
+# 会把 windows 0.57 / 0.61 写进 Cargo.lock；每次 cargo update（尤其在 Linux 下）
+# 都会让 gpu-allocator 漂移到 0.57/0.61，导致 Windows 下 wgpu-hal (windows 0.62)
+# 编译报 ID3D12Heap / CreatePlacedResource 类型不匹配。收窄为 "0.62" 彻底锁死。
+gpu-allocator = { path = "vendor/gpu-allocator" }
 
 [profile.dev]
 opt-level = 1
