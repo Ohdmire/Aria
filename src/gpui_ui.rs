@@ -45,7 +45,37 @@ pub fn data_dir() -> PathBuf {
         .join("com.ohdmire.aria")
 }
 
+/// 持有常驻主应用实体,使其生命周期与窗口解耦(Linux 隐藏到托盘关闭窗口时不销毁 App)。
+struct MainApp(gpui::Entity<App>);
+
+impl gpui::Global for MainApp {}
+
 static WINDOW: Mutex<Option<gpui::WindowHandle<App>>> = Mutex::new(None);
+#[cfg(not(windows))]
+static HIDING_WINDOWS: Mutex<Option<HashSet<gpui::WindowId>>> = Mutex::new(None);
+#[cfg(not(windows))]
+static WINDOW_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(windows))]
+fn mark_window_hiding(id: gpui::WindowId) {
+    if let Ok(mut guard) = HIDING_WINDOWS.lock() {
+        guard.get_or_insert_with(HashSet::new).insert(id);
+    }
+}
+
+#[cfg(not(windows))]
+fn consume_hiding_window(set: &mut HashSet<gpui::WindowId>, id: gpui::WindowId) -> bool {
+    set.remove(&id)
+}
+
+#[cfg(not(windows))]
+fn take_window_hiding(id: gpui::WindowId) -> bool {
+    HIDING_WINDOWS
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|set| consume_hiding_window(set, id)))
+        .unwrap_or(false)
+}
 
 /// 主窗口的 Win32 句柄:给原生文件对话框当 owner。没有 owner 时 Windows 上
 /// 对话框可能弹在主窗口后面,看起来像"点了没反应"。
@@ -106,15 +136,27 @@ fn on_should_close(window: &mut gpui::Window, cx: &mut gpui::App, view: &gpui::E
         {
             crate::win::block_ask();
             crate::win::hide_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
+            let _ = view.update(cx, |this, cx| {
+                this.prepare_for_tray_hide();
+                cx.notify();
+            });
+            return false;
         }
         #[cfg(not(windows))]
-        window.minimize_window();
-        let _ = view.update(cx, |this, cx| {
-            this.close_ask = false;
-            this.release_ui_caches();
-            cx.notify();
-        });
-        return false;
+        {
+            let wid = window.window_handle().window_id();
+            mark_window_hiding(wid);
+            if let Ok(mut slot) = WINDOW.lock() {
+                if slot.as_ref().is_some_and(|h| h.window_id() == wid) {
+                    *slot = None;
+                }
+            }
+            let _ = view.update(cx, |this, _| {
+                this.prepare_for_tray_hide();
+                this.persist();
+            });
+            return true;
+        }
     }
     if CLOSE_TO_MIN.load(std::sync::atomic::Ordering::Relaxed) {
         #[cfg(windows)]
@@ -3966,11 +4008,32 @@ impl App {
         }
     }
 
-    /// 收到托盘:藏窗口,任务栏不再留按钮。标题栏最小化不走这里。
-    /// 先让下一帧把询问框画掉并交出去,再藏。否则还原时会闪出藏起来前的那一帧。
-    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+    /// 清理仅属于当前窗口实例的临时 UI 状态与封面缓存。
+    fn prepare_for_tray_hide(&mut self) {
         self.close_ask = false;
+        self.close_remember = false;
+        self.edit = None;
+        self.edit_ctx = None;
+        self.open_menu = None;
+        self.ctx = None;
+        self.ctx_multi = false;
+        self.cancel_queue_drag();
+        self.text_layouts.borrow_mut().clear();
         self.release_ui_caches();
+    }
+
+    fn quit_now(&mut self) {
+        self.persist();
+        #[cfg(target_os = "linux")]
+        let _ = crate::kde::restore_wallpaper();
+        std::process::exit(0);
+    }
+
+    /// 收到托盘:藏窗口,任务栏不再留按钮。标题栏最小化不走这里。
+    /// Windows 先让下一帧把询问框画掉并交出去再藏;Linux 直接销毁窗口(常驻 App 不断播),
+    /// 点托盘或再次启动时按需重建。
+    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.prepare_for_tray_hide();
         #[cfg(windows)]
         {
             crate::win::block_ask();
@@ -3994,7 +4057,19 @@ impl App {
             }
         }
         #[cfg(not(windows))]
-        self.minimize_window(cx);
+        {
+            self.persist();
+            let handle = WINDOW.lock().ok().and_then(|mut g| g.take());
+            if let Some(handle) = handle {
+                let wid = handle.window_id();
+                mark_window_hiding(wid);
+                cx.defer(move |cx: &mut gpui::App| {
+                    if handle.update(cx, |_, window, _| window.remove_window()).is_err() {
+                        take_window_hiding(wid);
+                    }
+                });
+            }
+        }
     }
 
     /// 放掉界面上的解码封面。曲库索引留下,否则托盘切歌和再打开窗口都要重读 realm。
@@ -4009,11 +4084,32 @@ impl App {
     /// 延后一帧激活窗口:不能在 update 内部再 update 同一个 App(会 panic)。
     fn activate_window(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        crate::win::show_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
-        let handle = WINDOW.lock().ok().and_then(|g| *g);
-        if let Some(handle) = handle {
-            cx.defer(move |cx: &mut gpui::App| {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+        {
+            crate::win::show_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
+            let handle = WINDOW.lock().ok().and_then(|g| *g);
+            if let Some(handle) = handle {
+                cx.defer(move |cx: &mut gpui::App| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            cx.defer(|cx: &mut gpui::App| {
+                let existing = WINDOW.lock().ok().and_then(|g| *g);
+                if let Some(handle) = existing {
+                    if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                        return;
+                    }
+                    if let Ok(mut slot) = WINDOW.lock() {
+                        if slot.as_ref().is_some_and(|h| h.window_id() == handle.window_id()) {
+                            *slot = None;
+                        }
+                    }
+                }
+                if let Some(app) = cx.try_global::<MainApp>().map(|g| g.0.clone()) {
+                    open_main_window(cx, app, false);
+                }
             });
         }
     }
@@ -5007,17 +5103,11 @@ impl Render for App {
                             .child("×")
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 if CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
-                                    #[cfg(windows)]
                                     this.hide_to_tray(cx);
-                                    #[cfg(not(windows))]
-                                    window.minimize_window();
                                 } else if CLOSE_TO_MIN.load(std::sync::atomic::Ordering::Relaxed) {
                                     window.minimize_window();
                                 } else if CLOSE_TO_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
-                                    #[cfg(target_os = "linux")]
-                                    let _ = crate::kde::restore_wallpaper();
-                                    this.persist();
-                                    std::process::exit(0);
+                                    this.quit_now();
                                 } else {
                                     this.close_ask = true;
                                     this.close_remember = false;
@@ -8329,7 +8419,6 @@ impl App {
                         cx.notify();
                     })),
             )
-            .child(self.path_row(crate::t!("settings.torus_dir"), Field::TorusDir, s.torus_dir.clone(), cx))
             .child(
                 div()
                     .flex()
@@ -8362,10 +8451,7 @@ impl App {
                         this.reset_confirm = true;
                     }))
                     .child(self.danger_btn(crate::t!("action.quit_app"), cx, |this, _| {
-                        #[cfg(target_os = "linux")]
-                        let _ = crate::kde::restore_wallpaper();
-                        this.persist();
-                        std::process::exit(0);
+                        this.quit_now();
                     })),
 
             )
@@ -10216,10 +10302,7 @@ impl App {
                                     this.settings.close_action = Some("exit".to_string());
                                     sync_close_mode(&this.settings);
                                 }
-                                #[cfg(target_os = "linux")]
-                                let _ = crate::kde::restore_wallpaper();
-                                this.persist();
-                                std::process::exit(0);
+                                this.quit_now();
                             })),
                     ),
             )
@@ -11213,6 +11296,117 @@ fn window_default_size(cx: &gpui::App) -> (f32, f32) {
     clamp_window_size(1180.0, 720.0, sw, sh)
 }
 
+fn build_main_window_options(
+    cx: &gpui::App,
+    saved_w: Option<f32>,
+    saved_h: Option<f32>,
+    start_hidden: bool,
+) -> WindowOptions {
+    let (screen_x, screen_y, screen_w, screen_h) = ui_screen_bounds(cx)
+        .map(|b| {
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        })
+        .unwrap_or((0.0, 0.0, 1366.0, 768.0));
+    let (default_w, default_h) = clamp_window_size(1180.0, 720.0, screen_w, screen_h);
+    let (win_w, win_h) = clamp_window_size(
+        saved_w.unwrap_or(default_w),
+        saved_h.unwrap_or(default_h),
+        screen_w,
+        screen_h,
+    );
+    WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+            origin: gpui::point(
+                px(screen_x + ((screen_w - win_w) / 2.0).max(0.0)),
+                px(screen_y + ((screen_h - win_h) / 2.0).max(0.0)),
+            ),
+            size: gpui::size(px(win_w), px(win_h)),
+        })),
+        titlebar: None,
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        // 拖到多小都不至于把布局挤散(小屏幕上跟着初始尺寸一起收)
+        window_min_size: Some(gpui::size(px(win_w.min(860.0)), px(win_h.min(560.0)))),
+        // Wayland 托盘恢复窗口需要用 app_id 申请激活令牌。
+        app_id: Some("com.ohdmire.aria".into()),
+        show: !start_hidden,
+        focus: !start_hidden,
+        ..Default::default()
+    }
+}
+
+fn open_main_window(cx: &mut gpui::App, app: gpui::Entity<App>, start_hidden: bool) {
+    #[cfg(not(windows))]
+    if WINDOW_OPENING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let (saved_w, saved_h) = {
+        let s = &app.read(cx).settings;
+        (s.window_w, s.window_h)
+    };
+    let options = build_main_window_options(cx, saved_w, saved_h, start_hidden);
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let app_for_window = app.clone();
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
+                #[cfg(windows)]
+                {
+                    if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
+                        if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
+                            let raw = w32.hwnd.get();
+                            MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
+                            crate::win::watch_ask(raw);
+                        }
+                    }
+                }
+                let view = app_for_window.clone();
+                let close_view = view.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    on_should_close(window, cx, &close_view)
+                });
+                view
+            })
+            .await;
+        match opened {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    if let Ok(mut slot) = WINDOW.lock() {
+                        *slot = Some(handle);
+                    }
+                    if start_hidden {
+                        #[cfg(windows)]
+                        crate::win::block_ask();
+                    } else {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+            Err(e) => {
+                log::warn!("[ui] 创建主窗口失败: {e}");
+            }
+        }
+        #[cfg(not(windows))]
+        WINDOW_OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+    })
+    .detach();
+}
+
 pub fn run() {
     #[cfg(target_os = "linux")]
     if !single_instance() {
@@ -11220,197 +11414,140 @@ pub fn run() {
     }
     // 开机自启的命令行带 --hidden:不弹出主窗口,只留托盘。
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    gpui_platform::application().run(move |cx: &mut gpui::App| {
-        // 主窗口按「普通窗口」打开(不是最大化),尺寸用上次记下的、没有就用
-        // 默认 1180×720,再按显示器留边收缩 —— 以前直接以最大化启动
-        // (gpui:Maximized → zoom()),用户既不能拖边框改大小,看着也像
-        // "窗口被锁死"。屏幕小 / 高分屏同样不会被撑到屏幕外。
-        let saved = crate::settings::load_from(&data_dir());
-        let (screen_x, screen_y, screen_w, screen_h) = ui_screen_bounds(cx)
-            .map(|b| {
-                (
-                    f32::from(b.origin.x),
-                    f32::from(b.origin.y),
-                    f32::from(b.size.width),
-                    f32::from(b.size.height),
-                )
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut gpui::App| {
+            // 常驻主应用实体:生命周期与窗口解耦,Linux 隐藏到托盘关闭窗口时继续播放与响应托盘。
+            let app = cx.new(App::new);
+            cx.set_global(MainApp(app.clone()));
+
+            // KDE 壁纸插件:装包 + 切到 Aria(退出/关窗时还原)。
+            // 调试窗口模式或播放器模式不占用桌面壁纸。
+            #[cfg(target_os = "linux")]
+            {
+                let (render_mode, debug_window) = {
+                    let s = &app.read(cx).settings;
+                    (s.render_mode.clone(), s.debug_window)
+                };
+                crate::kde::sync_wallpaper(crate::kde::wants_wallpaper(
+                    &render_mode,
+                    debug_window,
+                ));
+            }
+            // 被 kill(SIGTERM/SIGINT)时也要还原壁纸,否则桌面停在最后一帧。
+            #[cfg(target_os = "linux")]
+            {
+                let signals = signal_hook::iterator::Signals::new([
+                    signal_hook::consts::SIGTERM,
+                    signal_hook::consts::SIGINT,
+                ])
+                .ok();
+                if let Some(mut signals) = signals {
+                    std::thread::spawn(move || {
+                        for _ in signals.forever() {
+                            let _ = crate::kde::restore_wallpaper();
+                            std::process::exit(0);
+                        }
+                    });
+                }
+            }
+            cx.on_window_closed(|cx, window_id| {
+                if let Ok(mut slot) = WINDOW.lock() {
+                    if slot.as_ref().is_some_and(|h| h.window_id() == window_id) {
+                        *slot = None;
+                    }
+                }
+                #[cfg(not(windows))]
+                if take_window_hiding(window_id) {
+                    return;
+                }
+                if let Some(app) = cx.try_global::<MainApp>().map(|g| g.0.clone()) {
+                    let _ = app.update(cx, |this, _| this.persist());
+                }
+                #[cfg(target_os = "linux")]
+                let _ = crate::kde::restore_wallpaper();
+                cx.quit();
             })
-            .unwrap_or((0.0, 0.0, 1366.0, 768.0));
-        let (default_w, default_h) = clamp_window_size(1180.0, 720.0, screen_w, screen_h);
-        let (win_w, win_h) = clamp_window_size(
-            saved.window_w.unwrap_or(default_w),
-            saved.window_h.unwrap_or(default_h),
-            screen_w,
-            screen_h,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
-                origin: gpui::point(
-                    px(screen_x + ((screen_w - win_w) / 2.0).max(0.0)),
-                    px(screen_y + ((screen_h - win_h) / 2.0).max(0.0)),
-                ),
-                size: gpui::size(px(win_w), px(win_h)),
-            })),
-            titlebar: None,
-            window_decorations: Some(gpui::WindowDecorations::Client),
-            // 拖到多小都不至于把布局挤散(小屏幕上跟着初始尺寸一起收)
-            window_min_size: Some(gpui::size(
-                px(win_w.min(860.0)),
-                px(win_h.min(560.0)),
-            )),
-            // Wayland 托盘恢复窗口需要用 app_id 申请激活令牌。
-            app_id: Some("com.ohdmire.aria".into()),
-            show: !start_hidden,
-            focus: !start_hidden,
-            ..Default::default()
-        };
-        // KDE 壁纸插件:装包 + 切到 Aria(退出/关窗时还原)。
-        // 调试窗口模式或播放器模式不占用桌面壁纸。
-        #[cfg(target_os = "linux")]
-        crate::kde::sync_wallpaper(crate::kde::wants_wallpaper(
-            &saved.render_mode,
-            saved.debug_window,
-        ));
-        // 被 kill(SIGTERM/SIGINT)时也要还原壁纸,否则桌面停在最后一帧。
-        #[cfg(target_os = "linux")]
-        {
-            let signals = signal_hook::iterator::Signals::new([
-                signal_hook::consts::SIGTERM,
-                signal_hook::consts::SIGINT,
-            ])
-            .ok();
-            if let Some(mut signals) = signals {
-                std::thread::spawn(move || {
-                    for _ in signals.forever() {
+            .detach();
+
+            // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到常驻 App 上。
+            let weak = app.downgrade();
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.activate_window(cx);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.step(-1);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.toggle_pause();
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.step(1);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let quit_view = weak.clone();
+                cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
+                    if quit_view.update(cx, |this, _| this.quit_now()).is_err() {
+                        #[cfg(target_os = "linux")]
                         let _ = crate::kde::restore_wallpaper();
                         std::process::exit(0);
                     }
                 });
             }
-        }
-        cx.on_window_closed(|cx, _| {
-            #[cfg(target_os = "linux")]
-            let _ = crate::kde::restore_wallpaper();
-            cx.quit();
-        })
-        .detach();
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            let view_slot: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<App>>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(None));
-            let view_slot_inner = view_slot.clone();
-            if let Ok(handle) = cx
-                .open_window(options, move |window, cx| {
-                    // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
-                    #[cfg(windows)]
-                    {
-                        if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
-                            if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
-                                let raw = w32.hwnd.get();
-                                MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
-                                crate::win::watch_ask(raw);
-                            }
-                        }
-                    }
-                    let view = cx.new(App::new);
-                    let close_view = view.clone();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        on_should_close(window, cx, &close_view)
-                    });
-                    *view_slot_inner.borrow_mut() = Some(view.clone());
-                    view
-                })
-                .await
-            {
-                cx.update(|cx| {
-                    if start_hidden {
-                        // Windows:窗口创建时就不显示。Linux:最小化,和「最小化到托盘」同一行为。
-                        #[cfg(windows)]
-                        crate::win::block_ask();
-                        #[cfg(not(windows))]
-                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
-                    } else {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                    *WINDOW.lock().unwrap() = Some(handle);
-                });
+            crate::tray::init(cx);
+
+            // 主窗口按「普通窗口」打开(不是最大化);Linux --hidden 下完全不创建窗口,只留托盘。
+            #[cfg(windows)]
+            open_main_window(cx, app.clone(), start_hidden);
+            #[cfg(not(windows))]
+            if !start_hidden {
+                open_main_window(cx, app.clone(), false);
             }
-            // 兜底轮询:窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
+
+            // 兜底轮询:无窗口或窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
             // 曲终自动切歌/进度/曲库结果都会停。这里只做"后台兜底 + 有变化才 notify",
             // 它不限制帧率(界面刷新是逐帧的,见 render 里的 request_animation_frame)。
-            // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到 App 方法上。
-            let view = view_slot.borrow_mut().take();
-            let weak = cx.update(|cx| {
-                let Some(view) = view else {
-                    return None;
-                };
-                let weak = view.downgrade();
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.activate_window(cx);
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if weak
+                    .update(cx, |this, cx| {
+                        if this.poll(cx) {
                             cx.notify();
-                        });
-                    });
-                }
+                        }
+                    })
+                    .is_err()
                 {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.step(-1);
-                            cx.notify();
-                        });
-                    });
+                    break;
                 }
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.toggle_pause();
-                            cx.notify();
-                        });
-                    });
-                }
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.step(1);
-                            cx.notify();
-                        });
-                    });
-                }
-                let quit_view = weak.clone();
-                cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
-                    // 退出前把窗口尺寸等最后一次改动落盘
-                    let _ = quit_view.update(cx, |this, _| this.persist());
-                    #[cfg(target_os = "linux")]
-                    let _ = crate::kde::restore_wallpaper();
-                    std::process::exit(0);
-                });
-                crate::tray::init(cx);
-                Some(weak)
-            });
-            if let Some(weak) = weak {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    if weak
-                        .update(cx, |this, cx| {
-                            if this.poll(cx) {
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
-    });
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]
@@ -11784,5 +11921,22 @@ mod mods_tests {
             App::filter_paste_text(Field::NumSpeed, "1.25x\n"),
             "1.25"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hiding_window_tracking_is_per_id_and_one_shot() {
+        let mut set = HashSet::new();
+        let w1 = gpui::WindowId::from(1u64);
+        let w2 = gpui::WindowId::from(2u64);
+        set.insert(w1);
+        assert!(!consume_hiding_window(&mut set, w2));
+        assert!(consume_hiding_window(&mut set, w1));
+        assert!(!consume_hiding_window(&mut set, w1));
+
+        mark_window_hiding(w1);
+        assert!(!take_window_hiding(w2));
+        assert!(take_window_hiding(w1));
+        assert!(!take_window_hiding(w1));
     }
 }
