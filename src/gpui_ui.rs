@@ -1272,6 +1272,8 @@ struct App {
     /// 自动检测到的路径(注册表 / storage.ini / PATH),只在变化时重新采集。
     probe_lazer_root: Option<std::path::PathBuf>,
     probe_stable_root: Option<std::path::PathBuf>,
+    probe_lazer_ok: bool,
+    probe_stable_ok: bool,
     probe_realm: Option<std::path::PathBuf>,
     probe_ffmpeg: Option<std::path::PathBuf>,
     probe_ffprobe: Option<std::path::PathBuf>,
@@ -1588,6 +1590,8 @@ impl App {
             sb_sticky: std::cell::Cell::new(None),
             probe_lazer_root: None,
             probe_stable_root: None,
+            probe_lazer_ok: false,
+            probe_stable_ok: false,
             probe_realm: None,
             probe_ffmpeg: None,
             probe_ffprobe: None,
@@ -1644,7 +1648,7 @@ impl App {
         let slot = self.lib_loading.clone();
         std::thread::spawn(move || {
             let _ = crate::lazer::set_custom_data_dir(lazer_dir.as_deref().map(Path::new));
-            crate::stable::set_custom_stable_dir(stable_dir.as_deref().map(Path::new));
+            let _ = crate::stable::set_custom_stable_dir(stable_dir.as_deref().map(Path::new));
             let lib = if source == "stable" {
                 crate::stable::stable_root().map(|root| crate::stable::library(&root))
             } else {
@@ -8585,9 +8589,34 @@ impl App {
     /// **可能变化时**采集(启动、改路径、换曲库源、刷新曲库、切到设置页),
     /// 而不是逐帧做,也不靠 TTL 过期。
     fn refresh_probes(&mut self) {
+        let lazer_custom = self
+            .settings
+            .lazer_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let stable_custom = self
+            .settings
+            .stable_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lazer_custom_ok = crate::lazer::set_custom_data_dir(lazer_custom.map(Path::new)).is_ok();
+        let stable_custom_ok =
+            crate::stable::set_custom_stable_dir(stable_custom.map(Path::new)).is_ok();
         self.probe_lazer_root = crate::lazer::data_root();
         self.probe_stable_root = crate::stable::stable_root();
         self.probe_realm = crate::lazer::realm_path();
+        self.probe_lazer_ok = if lazer_custom.is_some() {
+            lazer_custom_ok
+        } else {
+            self.probe_lazer_root.is_some()
+        };
+        self.probe_stable_ok = if stable_custom.is_some() {
+            stable_custom_ok
+        } else {
+            self.probe_stable_root.is_some()
+        };
         self.probe_ffmpeg = Self::which_in_path("ffmpeg");
         self.probe_ffprobe = Self::which_in_path("ffprobe");
         self.refresh_torus_probe();
@@ -8620,9 +8649,8 @@ impl App {
 
     fn path_ok(&self, field: Field, v: &Option<String>) -> bool {
         match field {
-            Field::LazerDir | Field::StableDir => {
-                v.as_ref().map(|p| Path::new(p).is_dir()).unwrap_or(true)
-            }
+            Field::LazerDir => self.probe_lazer_ok,
+            Field::StableDir => self.probe_stable_ok,
             Field::Ffmpeg => v
                 .as_deref()
                 .map(|p| Path::new(p).is_file())
