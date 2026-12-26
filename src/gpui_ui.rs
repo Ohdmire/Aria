@@ -371,10 +371,11 @@ enum Field {
     Ffprobe,
     TorusDir,
     Skin,
-    /// 全局快捷键的三条组合键文本(Windows `RegisterHotKey`;其它平台只保存不注册)。
+    /// 全局快捷键的四条组合键文本(Windows `RegisterHotKey`;其它平台只保存不注册)。
     HotkeyPrev,
     HotkeyToggle,
     HotkeyNext,
+    HotkeyQuickDelete,
     NumVolume,
     NumBgm,
     NumHits,
@@ -880,6 +881,51 @@ fn shuffled_indices(rng: &mut u64, n: usize, avoid: Option<usize>) -> Vec<usize>
     order
 }
 
+/// 快速删除当前播放列表曲目后,计算应切到的下一首下标(基于删除后的新列表 `0..old_len - 1`)。
+/// 列表为空时返回 `None`。
+fn quick_delete_next_index(
+    mode: crate::playlist::PlayMode,
+    old_len: usize,
+    removed_pos: usize,
+    rand_order: &mut Vec<usize>,
+    rand_pos: &mut usize,
+    rand_state: &mut u64,
+) -> Option<usize> {
+    if old_len == 0 || removed_pos >= old_len {
+        return None;
+    }
+    let new_len = old_len - 1;
+    if new_len == 0 {
+        rand_order.clear();
+        *rand_pos = 0;
+        return None;
+    }
+    match mode {
+        crate::playlist::PlayMode::ListOrder | crate::playlist::PlayMode::SingleLoop => {
+            Some(if removed_pos < new_len { removed_pos } else { 0 })
+        }
+        crate::playlist::PlayMode::Random => Some((xorshift(rand_state) as usize) % new_len),
+        crate::playlist::PlayMode::Shuffle => {
+            if rand_order.len() == old_len {
+                let old_rpos = rand_order.iter().position(|&x| x == removed_pos);
+                rand_order.retain(|&x| x != removed_pos);
+                for x in rand_order.iter_mut() {
+                    if *x > removed_pos {
+                        *x -= 1;
+                    }
+                }
+                if let Some(rp) = old_rpos.filter(|&rp| rp < new_len) {
+                    *rand_pos = rp;
+                    return Some(rand_order[rp]);
+                }
+            }
+            *rand_order = shuffled_indices(rand_state, new_len, None);
+            *rand_pos = 0;
+            Some(rand_order[0])
+        }
+    }
+}
+
 /// 固定行高虚拟列表的精确滚动像素:直接由 `logical_scroll_top` 换算,
 /// 避免 GPUI `scroll_px_offset_for_scrollbar()` 将未测量项高度记为 0 导致滚动后严重偏移。
 fn list_scrolled_px(item_ix: usize, offset_in_item: f32) -> f32 {
@@ -1253,10 +1299,12 @@ struct App {
     settings_scroll: gpui::ScrollHandle,
     /// 关于页「感谢名单」的滚动位置(限高滚动区)。
     about_thanks_scroll: gpui::ScrollHandle,
-    /// 曲库还没加载完时的待播请求。
-    pending_play: Option<(String, Option<String>, u32)>,
+    /// 曲库还没加载完时的待播请求 `(set_id, sha2, mods, from_queue)`。
+    pending_play: Option<(String, Option<String>, u32, bool)>,
     /// 最近一次成功下发到壁纸子进程的曲目 `(set_id, sha2, mods)`(重启壁纸进程时恢复用)。
     playing_track: Option<(String, Option<String>, u32)>,
+    /// 当前播放是否由播放列表发起(曲库双击/难度 chip 点播为 false)。
+    playing_from_queue: bool,
     path_cache: HashMap<String, PathEntry>,
     status_line: String,
     monitors: Vec<(String, String)>,
@@ -1485,10 +1533,11 @@ impl App {
             Field::Ffprobe,
             Field::TorusDir,
             Field::Skin,
-            // 快捷键的三行也要有焦点句柄,否则点进去收不到按键(录不进去)
+            // 快捷键的四行也要有焦点句柄,否则点进去收不到按键(录不进去)
             Field::HotkeyPrev,
             Field::HotkeyToggle,
             Field::HotkeyNext,
+            Field::HotkeyQuickDelete,
             Field::NumVolume,
             Field::NumBgm,
             Field::NumHits,
@@ -1582,6 +1631,7 @@ impl App {
             about_thanks_scroll: gpui::ScrollHandle::new(),
             pending_play: None,
             playing_track: None,
+            playing_from_queue: false,
             path_cache: load_path_cache(),
             status_line: String::new(),
             monitors: monitor_choices(),
@@ -1938,10 +1988,18 @@ impl App {
     }
 
     fn play(&mut self, set_id: &str, sha2: Option<&str>, mods: u32) {
-        self.play_at(set_id, sha2, mods, 0.0, self.settings.start_from_preview);
+        self.play_at(set_id, sha2, mods, 0.0, self.settings.start_from_preview, false);
     }
 
-    fn play_at(&mut self, set_id: &str, sha2: Option<&str>, mods: u32, start_ms: f32, start_from_preview: bool) {
+    fn play_at(
+        &mut self,
+        set_id: &str,
+        sha2: Option<&str>,
+        mods: u32,
+        start_ms: f32,
+        start_from_preview: bool,
+        from_queue: bool,
+    ) {
         let start_ms = start_ms.max(0.0);
         // 曲库还没解析完:若该难度已有路径缓存则直接开播,否则挂起等曲库
         let cached_explicit = sha2
@@ -1950,7 +2008,12 @@ impl App {
             .and_then(|k| self.path_cache.get(&k).cloned())
             .filter(|e| Path::new(&e.path).is_file());
         if self.lib.is_none() && cached_explicit.is_none() {
-            self.pending_play = Some((set_id.to_string(), sha2.map(|s| s.to_string()), mods));
+            self.pending_play = Some((
+                set_id.to_string(),
+                sha2.map(|s| s.to_string()),
+                mods,
+                from_queue,
+            ));
             self.toast(crate::t!("library.then_play"));
             return;
         }
@@ -2041,6 +2104,7 @@ impl App {
                 crate::kde::sync_wallpaper_async(true);
             }
             self.playing = true;
+            self.playing_from_queue = from_queue;
             self.playing_track = Some((
                 set_id.to_string(),
                 (!chosen.is_empty()).then_some(chosen.clone()),
@@ -2151,7 +2215,7 @@ impl App {
         self.pos = i;
         self.settings.playlist_pos = i;
         self.persist();
-        self.play(&t.set_id, sha.as_deref(), t.mods);
+        self.play_at(&t.set_id, sha.as_deref(), t.mods, 0.0, self.settings.start_from_preview, true);
     }
 
     /// 按难度策略从谱面集里选一个难度 sha2。
@@ -2433,9 +2497,10 @@ impl App {
         self.open_menu = None;
         self.close_remember = false;
         self.reset_confirm = false;
-        // 自启 / 日志的外部状态也回到默认
+        // 自启 / 日志 / 快捷键的外部状态也回到默认
         let _ = crate::settings::set_autostart(false);
         crate::logging::set_enabled(false);
+        self.apply_hotkeys();
         self.persist();
         // 曲库源 / 路径 / Unicode 显示已恢复默认,重新解析曲库
         self.spawn_library_load();
@@ -2814,6 +2879,7 @@ impl App {
         self.send(json!({"cmd": "unload"}));
         self.playing = false;
         self.playing_track = None;
+        self.playing_from_queue = false;
         self.awaiting_start = false;
         self.prog_ms = 0.0;
         self.prog_at = std::time::Instant::now();
@@ -2825,12 +2891,57 @@ impl App {
         }
     }
 
+    /// 全局快捷键「快速删除」:删除正在播放的播放列表曲目并切歌;
+    /// 若当前播放并非来自播放列表(如双击曲库播放),静默忽略。
+    fn quick_delete(&mut self) {
+        if !self.playing_from_queue {
+            return;
+        }
+        let Some((playing_set_id, _, _)) = self.playing_track.as_ref() else {
+            return;
+        };
+        let Some(cur) = self.queue.get(self.pos) else {
+            return;
+        };
+        if &cur.set_id != playing_set_id {
+            return;
+        }
+        let removed_pos = self.pos;
+        let old_len = self.queue.len();
+        let next = quick_delete_next_index(
+            self.settings.play_mode,
+            old_len,
+            removed_pos,
+            &mut self.rand_order,
+            &mut self.rand_pos,
+            &mut self.rand_state,
+        );
+        self.queue.remove(removed_pos);
+        self.selected.clear();
+        self.ctx = None;
+        if let Some(next_idx) = next {
+            self.pos = next_idx;
+            self.save_queue();
+            self.play_index(next_idx);
+        } else {
+            self.pos = 0;
+            self.save_queue();
+            self.unload();
+        }
+    }
+
     fn remove_at(&mut self, i: usize) {
         if i >= self.queue.len() {
             return;
         }
+        if i == self.pos {
+            self.playing_from_queue = false;
+        }
         self.queue.remove(i);
         self.selected.clear();
+        if self.queue.is_empty() {
+            self.playing_from_queue = false;
+        }
         if self.pos > 0 && i <= self.pos {
             self.pos -= 1;
         }
@@ -3459,11 +3570,14 @@ impl App {
         }
     }
 
-    /// 全局快捷键的三行(捕获模式:按键而不是打字)
+    /// 全局快捷键的四行(捕获模式:按键而不是打字)
     fn is_hotkey(field: Field) -> bool {
         matches!(
             field,
-            Field::HotkeyPrev | Field::HotkeyToggle | Field::HotkeyNext
+            Field::HotkeyPrev
+                | Field::HotkeyToggle
+                | Field::HotkeyNext
+                | Field::HotkeyQuickDelete
         )
     }
 
@@ -3614,7 +3728,7 @@ impl App {
     fn begin_edit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         // 进入快捷键捕获:先注销当前注册,否则按同一组合会被系统先吞掉,捕获不到
         if Self::is_hotkey(field) {
-            let _ = crate::hotkeys::apply(false, None, None, None);
+            let _ = crate::hotkeys::apply(false, None, None, None, None);
         }
         let value = match field {
             Field::Search => self.search.clone(),
@@ -3627,6 +3741,7 @@ impl App {
             Field::HotkeyPrev => self.settings.hotkey_prev.clone().unwrap_or_default(),
             Field::HotkeyToggle => self.settings.hotkey_toggle.clone().unwrap_or_default(),
             Field::HotkeyNext => self.settings.hotkey_next.clone().unwrap_or_default(),
+            Field::HotkeyQuickDelete => self.settings.hotkey_quick_delete.clone().unwrap_or_default(),
             _ => {
                 // 数值输入:点击后清空,直接输入新值;留空提交则保持原值
                 String::new()
@@ -3836,7 +3951,7 @@ impl App {
                 self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
             }
             Field::Skin => self.settings.skin = opt(text),
-            // 快捷键:三条文本一起重新注册(空 = 不绑定);规范化后的文本写回
+            // 快捷键:四条文本一起重新注册(空 = 不绑定);规范化后的文本写回
             Field::HotkeyPrev => {
                 self.settings.hotkey_prev = opt(text);
                 self.apply_hotkeys();
@@ -3847,6 +3962,10 @@ impl App {
             }
             Field::HotkeyNext => {
                 self.settings.hotkey_next = opt(text);
+                self.apply_hotkeys();
+            }
+            Field::HotkeyQuickDelete => {
+                self.settings.hotkey_quick_delete = opt(text);
                 self.apply_hotkeys();
             }
             _ => {
@@ -3871,18 +3990,20 @@ impl App {
         self.persist();
     }
 
-    /// 快捷键:把设置里的三条文本交给 `hotkeys` 线程重新注册(未启用 = 全部注销)。
+    /// 快捷键:把设置里的四条文本交给 `hotkeys` 线程重新注册(未启用 = 全部注销)。
     fn apply_hotkeys(&mut self) {
         match crate::hotkeys::apply(
             self.settings.hotkeys_enabled,
             self.settings.hotkey_prev.as_deref(),
             self.settings.hotkey_toggle.as_deref(),
             self.settings.hotkey_next.as_deref(),
+            self.settings.hotkey_quick_delete.as_deref(),
         ) {
             Ok(t) => {
                 self.settings.hotkey_prev = t.prev;
                 self.settings.hotkey_toggle = t.toggle;
                 self.settings.hotkey_next = t.next;
+                self.settings.hotkey_quick_delete = t.quick_delete;
             }
             Err(e) => self.toast(crate::tf!("fmt.hotkey_failed", err = e)),
         }
@@ -4221,8 +4342,15 @@ impl App {
             self.thumb_loader.clear();
             self.hero.clear();
             self.apply_filter();
-            if let Some((set_id, sha2, mods)) = self.pending_play.take() {
-                self.play(&set_id, sha2.as_deref(), mods);
+            if let Some((set_id, sha2, mods, from_queue)) = self.pending_play.take() {
+                self.play_at(
+                    &set_id,
+                    sha2.as_deref(),
+                    mods,
+                    0.0,
+                    self.settings.start_from_preview,
+                    from_queue,
+                );
             }
             dirty = true;
         }
@@ -4263,7 +4391,9 @@ impl App {
                 crate::hotkeys::Action::Prev => self.step(-1),
                 crate::hotkeys::Action::Toggle => self.toggle_pause(),
                 crate::hotkeys::Action::Next => self.step(1),
+                crate::hotkeys::Action::QuickDelete => self.quick_delete(),
             }
+            dirty = true;
         }
         let (t, playing, dur) = {
             let st = self.status.lock().unwrap();
@@ -8424,6 +8554,7 @@ impl App {
             .child(self.hotkey_row(crate::t!("action.prev"), Field::HotkeyPrev, s.hotkey_prev.clone(), cx))
             .child(self.hotkey_row(crate::t!("action.toggle"), Field::HotkeyToggle, s.hotkey_toggle.clone(), cx))
             .child(self.hotkey_row(crate::t!("action.next"), Field::HotkeyNext, s.hotkey_next.clone(), cx))
+            .child(self.hotkey_row(crate::t!("action.quick_delete"), Field::HotkeyQuickDelete, s.hotkey_quick_delete.clone(), cx))
             .child(section(crate::t!("section.system")))
             .child(self.toggle_row(crate::t!("settings.play_on_start"), s.play_on_start, "play_on_start", cx))
             .child(self.toggle_row(crate::t!("settings.autostart"), s.autostart, "autostart", cx))
@@ -8734,6 +8865,7 @@ impl App {
 
     fn restart_child(&mut self) {
         let was_playing = self.playing;
+        let was_from_queue = self.playing_from_queue;
         let (dur, eff_speed) = self.status_dur_and_speed();
         let resume_secs = interp_progress_secs(
             self.prog_ms,
@@ -8785,6 +8917,7 @@ impl App {
                     mods,
                     start_ms,
                     start_ms == 0.0 && self.settings.start_from_preview,
+                    was_from_queue,
                 );
                 if !was_playing {
                     self.playing = false;
@@ -9212,6 +9345,7 @@ impl App {
                                     Field::HotkeyPrev => this.settings.hotkey_prev = None,
                                     Field::HotkeyToggle => this.settings.hotkey_toggle = None,
                                     Field::HotkeyNext => this.settings.hotkey_next = None,
+                                    Field::HotkeyQuickDelete => this.settings.hotkey_quick_delete = None,
                                     _ => {}
                                 }
                                 this.apply_hotkeys();
@@ -10401,6 +10535,9 @@ impl App {
                                 this.queue.clear();
                                 this.selected.clear();
                                 this.pos = 0;
+                                this.playing_from_queue = false;
+                                this.rand_order.clear();
+                                this.rand_pos = 0;
                                 this.save_queue();
                                 this.clear_confirm = false;
                             })),
@@ -11844,6 +11981,118 @@ mod shuffle_tests {
         }
         assert_eq!(shuffled_indices(&mut 7u64, 1, Some(0)), vec![0]);
         assert!(shuffled_indices(&mut 7u64, 0, Some(0)).is_empty());
+    }
+
+    #[test]
+    fn quick_delete_next_index_list_and_single_loop() {
+        for mode in [
+            crate::playlist::PlayMode::ListOrder,
+            crate::playlist::PlayMode::SingleLoop,
+        ] {
+            let mut order = Vec::new();
+            let mut rpos = 0;
+            let mut rng = 1u64;
+            // 删除首项:新列表下标 0 就是原来的第 1 首
+            assert_eq!(quick_delete_next_index(mode, 3, 0, &mut order, &mut rpos, &mut rng), Some(0));
+            // 删除中间项:自然落到下一首
+            assert_eq!(quick_delete_next_index(mode, 3, 1, &mut order, &mut rpos, &mut rng), Some(1));
+            // 删除末项:回绕到开头
+            assert_eq!(quick_delete_next_index(mode, 3, 2, &mut order, &mut rpos, &mut rng), Some(0));
+            // 删除唯一一首:返回 None
+            assert_eq!(quick_delete_next_index(mode, 1, 0, &mut order, &mut rpos, &mut rng), None);
+        }
+    }
+
+    #[test]
+    fn quick_delete_next_index_random() {
+        let mut order = Vec::new();
+        let mut rpos = 0;
+        let mut rng = 0x1234_5678u64;
+        for _ in 0..20 {
+            let next = quick_delete_next_index(
+                crate::playlist::PlayMode::Random,
+                5,
+                2,
+                &mut order,
+                &mut rpos,
+                &mut rng,
+            )
+            .unwrap();
+            assert!(next < 4);
+        }
+        assert_eq!(
+            quick_delete_next_index(
+                crate::playlist::PlayMode::Random,
+                1,
+                0,
+                &mut order,
+                &mut rpos,
+                &mut rng,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn quick_delete_next_index_shuffle() {
+        let mut rng = 0x9999u64;
+        let mut order = vec![2, 0, 3, 1];
+        let mut rpos = 1;
+        // 删除 0(处于洗牌序列下标 1):剩余顺序重映射为 [1, 2, 0],下一个仍是原 3(新 2)
+        let next = quick_delete_next_index(
+            crate::playlist::PlayMode::Shuffle,
+            4,
+            0,
+            &mut order,
+            &mut rpos,
+            &mut rng,
+        );
+        assert_eq!(order, vec![1, 2, 0]);
+        assert_eq!(rpos, 1);
+        assert_eq!(next, Some(2));
+
+        // 删除当前轮最后一首:重洗新排列并从 0 开始
+        let next = quick_delete_next_index(
+            crate::playlist::PlayMode::Shuffle,
+            3,
+            0,
+            &mut order,
+            &mut rpos,
+            &mut rng,
+        );
+        assert_eq!(order.len(), 2);
+        assert_eq!(rpos, 0);
+        assert_eq!(next, Some(order[0]));
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1]);
+
+        // 排列长度失配时重建洗牌
+        order = vec![0];
+        let next = quick_delete_next_index(
+            crate::playlist::PlayMode::Shuffle,
+            4,
+            1,
+            &mut order,
+            &mut rpos,
+            &mut rng,
+        );
+        assert_eq!(order.len(), 3);
+        assert_eq!(rpos, 0);
+        assert_eq!(next, Some(order[0]));
+
+        // 唯一一首被删除:清空排列并返回 None
+        let next = quick_delete_next_index(
+            crate::playlist::PlayMode::Shuffle,
+            1,
+            0,
+            &mut order,
+            &mut rpos,
+            &mut rng,
+        );
+        assert_eq!(next, None);
+        assert!(order.is_empty());
+        assert_eq!(rpos, 0);
     }
 }
 

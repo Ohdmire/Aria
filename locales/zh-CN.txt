@@ -1,6 +1,7 @@
 # key = 文案。加一种语言就复制本文件再翻译。key 和 {占位符} 必须和 en.txt 一致。
 action.next = 下一首
 action.prev = 上一首
+action.quick_delete = 快速删除
 action.quit = 退出
 action.quit_app = 退出 Aria
 action.toggle = 播放 / 暂停

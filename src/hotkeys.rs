@@ -37,6 +37,7 @@ pub enum Action {
     Prev,
     Toggle,
     Next,
+    QuickDelete,
 }
 
 impl Action {
@@ -46,6 +47,7 @@ impl Action {
             Action::Prev => crate::t!("action.prev"),
             Action::Toggle => crate::t!("action.toggle_compact"),
             Action::Next => crate::t!("action.next"),
+            Action::QuickDelete => crate::t!("action.quick_delete"),
         }
     }
 
@@ -55,6 +57,7 @@ impl Action {
             Action::Prev => 1,
             Action::Toggle => 2,
             Action::Next => 3,
+            Action::QuickDelete => 4,
         }
     }
 
@@ -64,6 +67,7 @@ impl Action {
             1 => Some(Action::Prev),
             2 => Some(Action::Toggle),
             3 => Some(Action::Next),
+            4 => Some(Action::QuickDelete),
             _ => None,
         }
     }
@@ -101,11 +105,12 @@ impl Binding {
     }
 }
 
-/// 规范化后的三条文本(供设置持久化/回显)。
+/// 规范化后的四条文本(供设置持久化/回显)。
 pub struct Text {
     pub prev: Option<String>,
     pub toggle: Option<String>,
     pub next: Option<String>,
+    pub quick_delete: Option<String>,
 }
 
 #[cfg(windows)]
@@ -155,17 +160,18 @@ pub fn start(settings: &Settings) {
     }
 }
 
-/// 应用设置里的三条文本:`enabled` 为假时全部注销。返回规范化后的文本,
+/// 应用设置里的四条文本:`enabled` 为假时全部注销。返回规范化后的文本,
 /// 调用方写回设置供下次启动用;注册失败(冲突/非法组合)带错误信息返回。
 pub fn apply(
     enabled: bool,
     prev: Option<&str>,
     toggle: Option<&str>,
     next: Option<&str>,
+    quick_delete: Option<&str>,
 ) -> Result<Text, String> {
     #[cfg(windows)]
     {
-        let parsed = parse_inputs(prev, toggle, next)?;
+        let parsed = parse_inputs(prev, toggle, next, quick_delete)?;
         let bindings = if enabled { parsed.bindings } else { Vec::new() };
         register_bindings(bindings)?;
         Ok(parsed.text)
@@ -178,11 +184,23 @@ pub fn apply(
                 .filter(|t| !t.is_empty())
                 .map(str::to_string)
         };
-        let (prev, toggle, next) = (norm(prev), norm(toggle), norm(next));
-        if enabled && (prev.is_some() || toggle.is_some() || next.is_some()) {
+        let (prev, toggle, next, quick_delete) = (
+            norm(prev),
+            norm(toggle),
+            norm(next),
+            norm(quick_delete),
+        );
+        if enabled
+            && (prev.is_some() || toggle.is_some() || next.is_some() || quick_delete.is_some())
+        {
             return Err(crate::t!("hotkey.err.unsupported").into());
         }
-        Ok(Text { prev, toggle, next })
+        Ok(Text {
+            prev,
+            toggle,
+            next,
+            quick_delete,
+        })
     }
 }
 
@@ -311,6 +329,7 @@ fn bindings_from_settings(s: &Settings) -> Vec<Binding> {
         (Action::Prev, s.hotkey_prev.as_deref()),
         (Action::Toggle, s.hotkey_toggle.as_deref()),
         (Action::Next, s.hotkey_next.as_deref()),
+        (Action::QuickDelete, s.hotkey_quick_delete.as_deref()),
     ] {
         let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
             continue;
@@ -323,19 +342,21 @@ fn bindings_from_settings(s: &Settings) -> Vec<Binding> {
     out
 }
 
-/// 解析 UI 提交的三条文本;空 = 不绑定。两个动作不能共用同一组合。
+/// 解析 UI 提交的四条文本;空 = 不绑定。两个动作不能共用同一组合。
 #[cfg(windows)]
 fn parse_inputs(
     prev: Option<&str>,
     toggle: Option<&str>,
     next: Option<&str>,
+    quick_delete: Option<&str>,
 ) -> Result<ParsedConfig, String> {
     let mut bindings: Vec<Binding> = Vec::new();
-    let mut texts: [Option<String>; 3] = [None, None, None];
+    let mut texts: [Option<String>; 4] = [None, None, None, None];
     for (i, (action, text)) in [
         (Action::Prev, prev),
         (Action::Toggle, toggle),
         (Action::Next, next),
+        (Action::QuickDelete, quick_delete),
     ]
     .into_iter()
     .enumerate()
@@ -350,10 +371,15 @@ fn parse_inputs(
         texts[i] = Some(binding.text.clone());
         bindings.push(binding);
     }
-    let [prev, toggle, next] = texts;
+    let [prev, toggle, next, quick_delete] = texts;
     Ok(ParsedConfig {
         bindings,
-        text: Text { prev, toggle, next },
+        text: Text {
+            prev,
+            toggle,
+            next,
+            quick_delete,
+        },
     })
 }
 
@@ -551,17 +577,26 @@ mod tests {
 
     #[test]
     fn duplicate_combos_rejected() {
-        let err = parse_inputs(Some("Ctrl+Alt+Right"), Some("ctrl+alt+right"), None)
+        let err = parse_inputs(Some("Ctrl+Alt+Right"), Some("ctrl+alt+right"), None, None)
             .err()
             .expect("重复组合必须报错");
+        assert!(err.contains("同一个快捷键"));
+        let err = parse_inputs(Some("Ctrl+Alt+Right"), None, None, Some("ctrl+alt+right"))
+            .err()
+            .expect("快速删除与其他动作重复组合必须报错");
         assert!(err.contains("同一个快捷键"));
     }
 
     #[test]
     fn empty_fields_mean_no_binding() {
-        let parsed = parse_inputs(Some("  "), None, Some("Ctrl+Alt+N")).unwrap();
-        assert_eq!(parsed.bindings.len(), 1);
+        let parsed = parse_inputs(Some("  "), None, Some("Ctrl+Alt+N"), Some("ctrl+alt+d")).unwrap();
+        assert_eq!(parsed.bindings.len(), 2);
         assert_eq!(parsed.text.prev, None);
         assert_eq!(parsed.text.next.as_deref(), Some("Ctrl+Alt+N"));
+        assert_eq!(parsed.text.quick_delete.as_deref(), Some("Ctrl+Alt+D"));
+        assert_eq!(Action::from_id(Action::QuickDelete.id()), Some(Action::QuickDelete));
+        let b = parse_binding(Action::QuickDelete, "Ctrl+Alt+Delete").unwrap();
+        assert_eq!(b.action, Action::QuickDelete);
+        assert_eq!(b.text, "Ctrl+Alt+Delete");
     }
 }

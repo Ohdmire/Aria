@@ -1,6 +1,7 @@
 # key = text. To add a language, copy this file and translate. Keys and {placeholders} must match zh-CN.txt.
 action.next = Next
 action.prev = Previous
+action.quick_delete = Quick delete
 action.quit = Quit
 action.quit_app = Quit Aria
 action.toggle = Play / Pause

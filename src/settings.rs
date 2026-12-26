@@ -430,6 +430,9 @@ pub struct Settings {
     /// 下一首组合键(默认留空)。
     #[serde(default)]
     pub hotkey_next: Option<String>,
+    /// 快速删除组合键:删除正在播放的播放列表曲目并切歌(默认留空)。
+    #[serde(default)]
+    pub hotkey_quick_delete: Option<String>,
     /// 谱面集个性设置(set_id → override);只包含用户改过的集。
     #[serde(default)]
     pub set_overrides: HashMap<String, SetOverride>,
@@ -616,6 +619,7 @@ impl Default for Settings {
             hotkey_prev: None,
             hotkey_toggle: None,
             hotkey_next: None,
+            hotkey_quick_delete: None,
             set_overrides: HashMap::new(),
             playlist: Vec::new(),
             playlist_pos: 0,
@@ -1016,12 +1020,14 @@ mod tests {
         assert_eq!(d.hotkey_prev, None);
         assert_eq!(d.hotkey_toggle, None);
         assert_eq!(d.hotkey_next, None);
+        assert_eq!(d.hotkey_quick_delete, None);
         let legacy = serde_json::from_str::<Settings>(
             "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
         )
         .unwrap();
         assert!(!legacy.hotkeys_enabled, "缺字段应回落默认关");
         assert_eq!(legacy.hotkey_next, None, "缺字段不指定默认快捷键");
+        assert_eq!(legacy.hotkey_quick_delete, None, "缺字段不指定默认快捷键");
     }
 
     /// 曲名默认按 Unicode 原名显示(旧设置缺字段时同样默认勾选)。
