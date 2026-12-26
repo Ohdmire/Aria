@@ -1233,6 +1233,8 @@ struct App {
     probe_realm: Option<std::path::PathBuf>,
     probe_ffmpeg: Option<std::path::PathBuf>,
     probe_ffprobe: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    kde_restored_manually: bool,
     probe_torus_ok: bool,
     probe_torus_err: Option<String>,
 }
@@ -1506,6 +1508,8 @@ impl App {
             awaiting_start: false,
             load_seq_seen: 0,
             close_remember: false,
+            #[cfg(target_os = "linux")]
+            kde_restored_manually: false,
 
             menu_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.0)),
             menu_scroll: gpui::ScrollHandle::new(),
@@ -1964,6 +1968,13 @@ impl App {
         });
         let sent = child.send_raw(&cmd.to_string()).is_ok();
         if sent {
+            #[cfg(target_os = "linux")]
+            if self.kde_restored_manually
+                && crate::kde::wants_wallpaper(&self.settings.render_mode, self.settings.debug_window)
+            {
+                self.kde_restored_manually = false;
+                crate::kde::sync_wallpaper_async(true);
+            }
             self.playing = true;
             self.playing_track = Some((
                 set_id.to_string(),
@@ -2366,7 +2377,16 @@ impl App {
         self.apply_filter();
         // 能热更新的参数立刻生效
         self.send_live_settings();
+        #[cfg(target_os = "linux")]
+        self.sync_kde_wallpaper();
         self.toast(crate::t!("toast.defaults_restored"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_kde_wallpaper(&mut self) {
+        let want = crate::kde::wants_wallpaper(&self.settings.render_mode, self.settings.debug_window);
+        self.kde_restored_manually = !want;
+        crate::kde::sync_wallpaper_async(want);
     }
 
     /// 子进程刚(重)启动时,把保存的会话参数一次性下发。
@@ -3122,23 +3142,7 @@ impl App {
                 self.settings.debug_window = !self.settings.debug_window;
                 self.send(json!({"cmd": "set_debug_window", "on": self.settings.debug_window}));
                 #[cfg(target_os = "linux")]
-                {
-                    let on = self.settings.debug_window;
-                    std::thread::spawn(move || {
-                        if on {
-                            if let Err(e) = crate::kde::restore_wallpaper() {
-                                log::warn!("[kde] 还原桌面壁纸失败: {e}");
-                            }
-                        } else {
-                            if let Err(e) = crate::kde::install_plugin() {
-                                log::warn!("[kde] 安装壁纸插件失败: {e}");
-                            }
-                            if let Err(e) = crate::kde::enable_wallpaper() {
-                                log::warn!("[kde] 启用壁纸插件失败: {e}");
-                            }
-                        }
-                    });
-                }
+                self.sync_kde_wallpaper();
             }
             "hotkeys_enabled" => {
                 self.settings.hotkeys_enabled = !self.settings.hotkeys_enabled;
@@ -5509,6 +5513,8 @@ impl App {
                 self.settings.render_mode = value;
                 // 运行中切换也要立刻下发,否则子进程还按旧模式走(改了没反应)
                 self.send(json!({"cmd": "set_render_mode", "mode": self.settings.render_mode}));
+                #[cfg(target_os = "linux")]
+                self.sync_kde_wallpaper();
             }
             DropKind::Speed => {
                 self.settings.speed = value.parse().unwrap_or(1.0);
@@ -8568,9 +8574,12 @@ impl App {
             self.toast(crate::t!("toast.wallpaper_restored"));
         }
         #[cfg(target_os = "linux")]
-        match crate::kde::restore_wallpaper() {
-            Ok(()) => self.toast(crate::t!("toast.wallpaper_restored")),
-            Err(e) => self.toast(crate::tf!("fmt.restore_failed", err = e)),
+        {
+            self.kde_restored_manually = true;
+            match crate::kde::restore_wallpaper() {
+                Ok(()) => self.toast(crate::t!("toast.wallpaper_restored")),
+                Err(e) => self.toast(crate::tf!("fmt.restore_failed", err = e)),
+            }
         }
     }
 
@@ -11256,24 +11265,12 @@ pub fn run() {
             ..Default::default()
         };
         // KDE 壁纸插件:装包 + 切到 Aria(退出/关窗时还原)。
-        // 调试窗口模式画面在独立窗口里,不占用桌面壁纸。
+        // 调试窗口模式或播放器模式不占用桌面壁纸。
         #[cfg(target_os = "linux")]
-        {
-            if saved.debug_window {
-                if let Err(e) = crate::kde::restore_wallpaper() {
-                    log::warn!("[kde] 还原桌面壁纸失败: {e}");
-                }
-            } else {
-                if let Err(e) = crate::kde::install_plugin() {
-                    log::warn!("[kde] 安装壁纸插件失败: {e}");
-                }
-                if !crate::kde::plugin_installed() {
-                    log::warn!("[kde] 壁纸插件未安装,壁纸不会显示(libariaplugin.so 缺失?)");
-                } else if let Err(e) = crate::kde::enable_wallpaper() {
-                    log::warn!("[kde] 切换壁纸失败: {e}");
-                }
-            }
-        }
+        crate::kde::sync_wallpaper(crate::kde::wants_wallpaper(
+            &saved.render_mode,
+            saved.debug_window,
+        ));
         // 被 kill(SIGTERM/SIGINT)时也要还原壁纸,否则桌面停在最后一帧。
         #[cfg(target_os = "linux")]
         {

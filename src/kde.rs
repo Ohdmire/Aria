@@ -241,6 +241,42 @@ pub fn restore_wallpaper() -> Result<(), String> {
     Ok(())
 }
 
+/// 当前配置下是否需要接管 KDE 桌面壁纸（调试窗口模式或播放器模式均不占用桌面壁纸）。
+pub fn wants_wallpaper(render_mode: &str, debug_window: bool) -> bool {
+    !debug_window && render_mode != "off"
+}
+
+/// 同步 KDE 桌面壁纸状态：`true` 装包并切换为 Aria，`false` 还原原壁纸。
+pub fn sync_wallpaper(want: bool) {
+    if want {
+        if let Err(e) = install_plugin() {
+            log::warn!("[kde] 安装壁纸插件失败: {e}");
+        }
+        if !plugin_installed() {
+            log::warn!("[kde] 壁纸插件未安装,壁纸不会显示(libariaplugin.so 缺失?)");
+        } else if let Err(e) = enable_wallpaper() {
+            log::warn!("[kde] 切换壁纸失败: {e}");
+        }
+    } else if let Err(e) = restore_wallpaper() {
+        log::warn!("[kde] 还原桌面壁纸失败: {e}");
+    }
+}
+
+static SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 异步串行同步 KDE 桌面壁纸状态，避免频繁切换时 `qdbus` 乱序覆盖，也不阻塞 UI 线程。
+pub fn sync_wallpaper_async(want: bool) {
+    let seq = SYNC_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    std::thread::spawn(move || {
+        let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if SYNC_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        sync_wallpaper(want);
+    });
+}
+
 /// qdbus6 > qdbus(Plasma 6 的脚本接口签名两代一致)。
 fn run_plasma_script(script: &str) -> Result<String, String> {
     for dbus in ["qdbus6", "qdbus"] {
@@ -535,5 +571,18 @@ impl ShmSink {
             (self.renderer.width, self.renderer.height, self.renderer.padded_row);
         self.publisher.publish(w, h, stride, &self.buf);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_wallpaper;
+
+    #[test]
+    fn wants_wallpaper_respects_player_mode_and_debug_window() {
+        assert!(wants_wallpaper("always", false));
+        assert!(!wants_wallpaper("off", false));
+        assert!(!wants_wallpaper("always", true));
+        assert!(!wants_wallpaper("off", true));
     }
 }

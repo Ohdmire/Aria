@@ -1617,7 +1617,10 @@ impl WallApp {
             track_duration_ms: 0.0,
             audio_offset_ms: 0.0,
             dur_cache: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(windows)]
             render_mode: RenderMode::AutoPause,
+            #[cfg(not(windows))]
+            render_mode: RenderMode::Always,
             fs_paused: false,
             ffmpeg_bin: None,
             ffprobe_bin: None,
@@ -2661,7 +2664,7 @@ impl WallApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if self.kde_output {
+        if self.kde_output && self.surf.is_some() {
             let target_bounds = self.resolved_monitor_bounds();
             let host = win::host_of(target_bounds);
             self.refresh_hz = win::refresh_hz(target_bounds).max(1);
@@ -3493,7 +3496,7 @@ impl WallApp {
         self.stall_strikes = 0;
         self.audio_watch = (f64::NEG_INFINITY, None);
         let game_data = self.game.as_ref().unwrap();
-        if self.window.is_some() {
+        if self.window.is_some() || self.surf.is_some() {
             let (w, h) = self.scene_size;
             let mut scene = SceneState::new(game_data, w, h);
             self.hud_options().apply_to(&mut scene);
@@ -5003,7 +5006,7 @@ impl WallApp {
                 if self.preview_size.is_none() && on != self.debug_window {
                     self.debug_window = on;
                     log::info!("[window] 调试窗口模式: {on},重建窗口");
-                    if self.window.is_some() || self.kde_output {
+                    if self.window.is_some() || self.surf.is_some() {
                         // 拆会话 + 销毁窗口,立即按新形态重走加载(挂桌面
                         // 或开调试窗口)。Destroyed 事件随后到达:两个方向
                         // 都不会重复 Reload —— 开启方向 helper 为真直接跳过;
