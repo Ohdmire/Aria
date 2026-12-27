@@ -8549,12 +8549,33 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.cursor_trail"), s.cursor_trail, "cursor_trail", cx))
             .child(self.toggle_row(crate::t!("settings.cursor_ripples"), s.cursor_ripples, "cursor_ripples", cx))
             .child(self.step_row(crate::t!("settings.cursor_size"), format!("{:.2}", s.cursor_size), "cursor_size", cx))
-            .child(section(crate::t!("section.hotkeys")))
-            .child(self.toggle_row(crate::t!("settings.hotkeys_enable"), s.hotkeys_enabled, "hotkeys_enabled", cx))
-            .child(self.hotkey_row(crate::t!("action.prev"), Field::HotkeyPrev, s.hotkey_prev.clone(), cx))
-            .child(self.hotkey_row(crate::t!("action.toggle"), Field::HotkeyToggle, s.hotkey_toggle.clone(), cx))
-            .child(self.hotkey_row(crate::t!("action.next"), Field::HotkeyNext, s.hotkey_next.clone(), cx))
-            .child(self.hotkey_row(crate::t!("action.quick_delete"), Field::HotkeyQuickDelete, s.hotkey_quick_delete.clone(), cx))
+            .children({
+                #[cfg(not(target_os = "linux"))]
+                {
+                    vec![
+                        section(crate::t!("section.hotkeys")).into_any_element(),
+                        self.toggle_row(crate::t!("settings.hotkeys_enable"), s.hotkeys_enabled, "hotkeys_enabled", cx)
+                            .into_any_element(),
+                        self.hotkey_row(crate::t!("action.prev"), Field::HotkeyPrev, s.hotkey_prev.clone(), cx)
+                            .into_any_element(),
+                        self.hotkey_row(crate::t!("action.toggle"), Field::HotkeyToggle, s.hotkey_toggle.clone(), cx)
+                            .into_any_element(),
+                        self.hotkey_row(crate::t!("action.next"), Field::HotkeyNext, s.hotkey_next.clone(), cx)
+                            .into_any_element(),
+                        self.hotkey_row(
+                            crate::t!("action.quick_delete"),
+                            Field::HotkeyQuickDelete,
+                            s.hotkey_quick_delete.clone(),
+                            cx,
+                        )
+                        .into_any_element(),
+                    ]
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Vec::<gpui::AnyElement>::new()
+                }
+            })
             .child(section(crate::t!("section.system")))
             .child(self.toggle_row(crate::t!("settings.play_on_start"), s.play_on_start, "play_on_start", cx))
             .child(self.toggle_row(crate::t!("settings.autostart"), s.autostart, "autostart", cx))
@@ -9300,6 +9321,7 @@ impl App {
     }
 
     /// 一行快捷键:说明 + 组合键文本框 + 清除。
+    #[cfg(not(target_os = "linux"))]
     fn hotkey_row(
         &self,
         label: &'static str,
