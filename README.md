@@ -46,8 +46,9 @@ cargo build --release
 ## 核心特色
 
 - **storyboard支持** —— 享受storyboard!
+- **玩家回放支持** —— 支持播放本地回放和自动优化打击时机与光标轨迹
 - **双端支持** —— osu!stable与 osu!lazer都可使用
-- **随心选歌** —— 曲库可按收藏夹 / 星级 / 关键词 / 仅 storyboard·视频过滤
+- **随心选歌** —— 曲库可按收藏夹 / 星级 / 关键词 / 仅 storyboard·视频 / 仅含回放过滤
 - **画面增强** —— FSR / Anime4K 超分让视频与背景更清晰
 
 ## 注意事项

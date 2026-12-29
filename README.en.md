@@ -45,8 +45,9 @@ cargo build --release
 ## Key Features
 
 - **Storyboard support** — Enjoy osu! storyboards on your desktop!
+- **Player replay support** — Play local replays with automatic timing and aim trajectory optimization
 - **Dual-client support** — Works with both osu!stable and osu!lazer
-- **Flexible song selection** — Filter your library by collection, star rating, keyword, or storyboard/video only
+- **Flexible song selection** — Filter your library by collection, star rating, keyword, storyboard/video only, or replays only
 - **Visual enhancement** — FSR / Anime4K upscaling for sharper videos and backgrounds
 
 ## Notes
