@@ -9,8 +9,8 @@
 //! 存在为准。
 
 use crate::lazer::{
-    declared_background, image_data_url, is_sb_video_name, pick_cover_file, LazerBeatmap, LazerCollection, LazerFile,
-    LazerLibrary, LazerSet,
+    declared_background, image_data_url, is_sb_video_name, pick_cover_file, LazerBeatmap,
+    LazerCollection, LazerFile, LazerLibrary, LazerSet, LocalReplay,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -334,14 +334,192 @@ pub fn library(root: &Path) -> Result<LazerLibrary, String> {
     }
     collections.sort_by_key(|c| !c.name.eq_ignore_ascii_case("favourites"));
 
+    let replays = discover_replays(root);
+    let total_replays: usize = replays.values().map(|v| v.len()).sum();
     log::info!(
-        "stable 曲库:{} 个谱面集({} 个目录缺失)/ {} 个收藏夹({:.2}s)",
+        "stable 曲库:{} 个谱面集({} 个目录缺失)/ {} 个收藏夹 / {} 条回放({:.2}s)",
         sets.len(),
         missing,
         collections.len(),
+        total_replays,
         started.elapsed().as_secs_f64()
     );
-    Ok(LazerLibrary { sets, collections, skins: Vec::new() })
+    Ok(LazerLibrary { sets, collections, skins: Vec::new(), replays })
+}
+
+/// 扫描 osu!stable 本地回放：`Data/r/<md5>-<ticks>.osr`（优先与 `scores.db` 关联元数据）
+/// 以及 `Replays/*.osr`（上限 2000 个）。键为小写 `beatmap_md5`。
+fn discover_replays(root: &Path) -> HashMap<String, Vec<LocalReplay>> {
+    use std::collections::HashSet;
+
+    const DOTNET_UNIX_EPOCH_SECS: i64 = 62_135_596_800;
+    const WINDOWS_FILETIME_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    const MAX_SCAN_FILES: usize = 2000;
+
+    let mut out: HashMap<String, Vec<LocalReplay>> = HashMap::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    // 1. 收集 Data/r/*.osr 按 md5 分组：(ticks_opt, full_path)
+    let mut data_r: HashMap<String, Vec<(Option<i64>, PathBuf)>> = HashMap::new();
+    let data_r_dir = root.join("Data").join("r");
+    if let Ok(entries) = std::fs::read_dir(&data_r_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let ext_ok = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("osr"));
+            if !ext_ok || !path.is_file() {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if let Some((md5_part, tick_part)) = stem.split_once('-') {
+                if md5_part.len() == 32 && md5_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let ticks = tick_part.parse::<i64>().ok();
+                    data_r
+                        .entry(md5_part.to_ascii_lowercase())
+                        .or_default()
+                        .push((ticks, path));
+                }
+            }
+        }
+    }
+
+    // 2. 解析 scores.db 并匹配 Data/r/ 下的 .osr 文件
+    let mut matched_paths: HashSet<PathBuf> = HashSet::new();
+    if let Ok(score_list) = osu_db::score::ScoreList::from_file(root.join("scores.db")) {
+        for bm in score_list.beatmaps {
+            let Some(md5_raw) = bm.hash else { continue };
+            let md5 = md5_raw.to_ascii_lowercase();
+            let Some(files) = data_r.get(&md5) else { continue };
+            for sc in bm.scores {
+                if sc.mode != osu_db::Mode::Standard {
+                    continue;
+                }
+                let mod_bits = sc.mods.bits();
+                if mod_bits & crate::replay_repair::UNSUPPORTED_LEGACY_BITS != 0 {
+                    continue;
+                }
+                let sub_ticks = (sc.timestamp.timestamp_subsec_nanos() / 100) as i64;
+                let filetime_ticks = sc
+                    .timestamp
+                    .timestamp()
+                    .checked_add(WINDOWS_FILETIME_UNIX_EPOCH_SECS)
+                    .map(|s| s * 10_000_000 + sub_ticks);
+                let dotnet_ticks = sc
+                    .timestamp
+                    .timestamp()
+                    .checked_add(DOTNET_UNIX_EPOCH_SECS)
+                    .map(|s| s * 10_000_000 + sub_ticks);
+                let match_ticks = |tt: i64| {
+                    files
+                        .iter()
+                        .find(|(ft, _)| *ft == Some(tt))
+                        .or_else(|| {
+                            files.iter().find(|(ft, _)| {
+                                ft.is_some_and(|v| (v - tt).abs() <= 10_000_000)
+                            })
+                        })
+                        .map(|(_, p)| p)
+                };
+                let chosen = filetime_ticks
+                    .and_then(match_ticks)
+                    .or_else(|| dotnet_ticks.and_then(match_ticks));
+                let Some(path) = chosen else { continue };
+                let path_str = path.to_string_lossy().into_owned();
+                if !seen_paths.insert(path_str.clone()) {
+                    continue;
+                }
+                matched_paths.insert(path.clone());
+                let total_hits = sc.count_300 as f64 + sc.count_100 as f64 + sc.count_50 as f64 + sc.count_miss as f64;
+                let acc = if total_hits > 0.0 {
+                    (sc.count_300 as f64 * 300.0 + sc.count_100 as f64 * 100.0 + sc.count_50 as f64 * 50.0)
+                        / (total_hits * 300.0)
+                } else {
+                    0.0
+                };
+                out.entry(md5.clone()).or_default().push(LocalReplay {
+                    path: path_str,
+                    player: sc.player_name.unwrap_or_default(),
+                    mods: mod_bits,
+                    lazer_acronyms: Vec::new(),
+                    total_score: sc.score as i64,
+                    accuracy: acc,
+                    max_combo: sc.max_combo as i32,
+                    date_ms: sc.timestamp.timestamp_millis(),
+                    is_lazer: false,
+                });
+            }
+        }
+    }
+
+    // 3. 补扫未匹配的 Data/r/*.osr 与 Replays/*.osr（仅读头，上限 2000）
+    let mut extras: Vec<PathBuf> = data_r
+        .into_values()
+        .flatten()
+        .map(|(_, p)| p)
+        .filter(|p| !matched_paths.contains(p))
+        .collect();
+    let replays_dir = root.join("Replays");
+    if let Ok(entries) = std::fs::read_dir(&replays_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let ext_ok = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("osr"));
+            if ext_ok && path.is_file() {
+                extras.push(path);
+            }
+        }
+    }
+    for path in extras.into_iter().take(MAX_SCAN_FILES) {
+        let path_str = path.to_string_lossy().into_owned();
+        if seen_paths.contains(&path_str) {
+            continue;
+        }
+        let Ok(h) = crate::replay_repair::peek_osr_header(&path) else {
+            continue;
+        };
+        if h.game_mode != 0 || h.mods & crate::replay_repair::UNSUPPORTED_LEGACY_BITS != 0 {
+            continue;
+        }
+        let md5 = h.beatmap_md5.to_ascii_lowercase();
+        if md5.is_empty() {
+            continue;
+        }
+        seen_paths.insert(path_str.clone());
+        let total_hits = h.count300 as f64 + h.count100 as f64 + h.count50 as f64 + h.misses as f64;
+        let acc = if total_hits > 0.0 {
+            (h.count300 as f64 * 300.0 + h.count100 as f64 * 100.0 + h.count50 as f64 * 50.0)
+                / (total_hits * 300.0)
+        } else {
+            0.0
+        };
+        let date_ms = (h.timestamp as i64 / 10_000)
+            .saturating_sub(DOTNET_UNIX_EPOCH_SECS * 1000);
+        out.entry(md5).or_default().push(LocalReplay {
+            path: path_str,
+            player: h.player_name,
+            mods: h.mods,
+            lazer_acronyms: Vec::new(),
+            total_score: h.total_score as i64,
+            accuracy: acc,
+            max_combo: h.max_combo as i32,
+            date_ms,
+            is_lazer: h.version >= 30_000_001,
+        });
+    }
+
+    for list in out.values_mut() {
+        list.sort_by(|a, b| {
+            b.total_score
+                .cmp(&a.total_score)
+                .then_with(|| b.accuracy.total_cmp(&a.accuracy))
+                .then_with(|| b.date_ms.cmp(&a.date_ms))
+        });
+    }
+    out
 }
 
 /// stable 谱面集封面:难度 `.osu` 声明的背景图。文件清单只有目录

@@ -392,6 +392,8 @@ enum Field {
     /// 曲目个性设置里的数值项(草稿,保存后才写入)。
     OvOffset,
     OvBg,
+    /// 曲目个性设置里的指定回放文件选择。
+    OvReplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +432,7 @@ struct Row {
     /// 星级过滤后该谱面集剩余的难度数。
     diffs_in_range: usize,
     has_sb: bool,
+    has_replay: bool,
     added: i64,
     creator: String,
     size: i64,
@@ -463,6 +466,22 @@ struct PlayStatus {
     loaded_start: f64,
     /// 合并后的 Kiai 高潮时间段 `(start_secs, end_secs)` (由 `loaded` 事件上报)。
     kiai_ranges: Vec<(f64, f64)>,
+    /// 当前正在播放的玩家回放玩家名（None = Autoplay）。
+    replay_player: Option<String>,
+    /// 当前回放是否启用了自动优化。
+    replay_fixed: bool,
+    /// 当前回放是否为 osu!stable (classic) 判定规则。
+    replay_classic: bool,
+    /// 当前回放生效的 Mod 位（来自 `loaded` 事件的 `mods`）。
+    replay_mods: u32,
+    /// 原始回放 Miss 数。
+    replay_orig_miss: u32,
+    /// 优化后回放 Miss 数。
+    replay_fixed_miss: u32,
+    /// 原始回放 SliderBreak 数。
+    replay_orig_sb: u32,
+    /// 优化后回放 SliderBreak 数。
+    replay_fixed_sb: u32,
 }
 
 struct Editor {
@@ -736,6 +755,8 @@ enum DropKind {
     OvHitsound,
     OvBeatmapHitsounds,
     OvGameplayHidden,
+    OvReplayAutoFix,
+    OvReplay,
 }
 
 struct LibBarDrag;
@@ -1196,10 +1217,14 @@ struct ModsDialog {
     batch: Option<usize>,
     /// 批量导入的难度策略(非批量对话框忽略)。
     batch_diff: BatchDiff,
+    /// 批量导入/多选编辑时是否优先选用有本地回放的难度。
+    prefer_replay: bool,
 }
 
 struct OverrideEdit {
     set_id: String,
+    sha2: Option<String>,
+    diff_name: Option<String>,
     ov: crate::settings::SetOverride,
 }
 
@@ -1220,6 +1245,7 @@ struct App {
     sort: SortKey,
     desc: bool,
     sb_only: bool,
+    replay_only: bool,
     // 队列
     queue: Vec<QueueTrack>,
     pos: usize,
@@ -1570,6 +1596,7 @@ impl App {
             sort: SortKey::Added,
             desc: true,
             sb_only,
+            replay_only: false,
             queue: Vec::new(),
             pos: 0,
             rand_order: Vec::new(),
@@ -1747,6 +1774,14 @@ impl App {
                         if let Some(p) = cover_path(set, root.as_deref()) {
                             cover_paths.insert(set.id.clone(), p);
                         }
+                        let has_replay = set.beatmaps.iter().any(|b| {
+                            let key = if set.root.is_none() {
+                                b.sha2.to_ascii_lowercase()
+                            } else {
+                                b.md5.to_ascii_lowercase()
+                            };
+                            lib.replays.contains_key(&key)
+                        });
                         all.push(Row {
                             set_id: set.id.clone(),
                             sha2,
@@ -1761,6 +1796,7 @@ impl App {
                             diffs: set.beatmaps.len(),
                             diffs_in_range: set.beatmaps.len(),
                             has_sb: set.sb_video,
+                            has_replay,
                             added: set.date_added_ms,
                             creator: set.creator.clone(),
                             size: set.files.iter().map(|f| f.size as i64).sum(),
@@ -1867,6 +1903,9 @@ impl App {
                     return false;
                 }
                 if self.sb_only && !r.has_sb {
+                    return false;
+                }
+                if self.replay_only && !r.has_replay {
                     return false;
                 }
                 if let Some(md5s) = &coll_md5 {
@@ -2017,22 +2056,10 @@ impl App {
             self.toast(crate::t!("library.then_play"));
             return;
         }
-        // 难度策略:显式难度优先,否则按设置(最难 / 最容易 / 指定星级)
+        // 难度策略:显式难度优先,否则按设置(最难 / 最容易 / 指定星级 + 优先回放 + mods 匹配)
         let chosen: String = match sha2 {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => {
-                let policy = match self.settings.target_star {
-                    None => crate::playlist::PickPolicy::Hardest,
-                    Some(t) if t < 0.0 => crate::playlist::PickPolicy::Easiest,
-                    Some(t) => crate::playlist::PickPolicy::Custom(t),
-                };
-                self.lib
-                    .as_ref()
-                    .and_then(|l| self.set_idx.get(set_id).and_then(|i| l.sets.get(*i)))
-                    .filter(|set| !set.beatmaps.is_empty())
-                    .map(|set| crate::playlist::pick_diff(set, policy).sha2.clone())
-                    .unwrap_or_default()
-            }
+            _ => self.policy_pick_with_mods(set_id, mods).unwrap_or_default(),
         };
         let key = format!("{set_id}/{chosen}");
         let cached = self
@@ -2070,6 +2097,7 @@ impl App {
         self.preview = None;
         let skin = self.resolve_skin();
         let monitor = self.monitor_bounds();
+        let replay_paths = self.pick_replay_paths(set_id, &chosen, mods);
         let cmd = serde_json::json!({
             "cmd": "load", "path": path,
             "speed": self.settings.speed,
@@ -2093,6 +2121,9 @@ impl App {
             "upscale_quality": self.settings.upscale_quality,
             "monitor": monitor,
             "monitor_device": self.settings.monitor,
+            "replay_paths": replay_paths,
+            "replay_auto_fix": eff.replay_auto_fix,
+            "replay_follow_mods": self.settings.replay_follow_mods,
         });
         let sent = child.send_raw(&cmd.to_string()).is_ok();
         if sent {
@@ -2124,6 +2155,14 @@ impl App {
                 st.t = start_secs;
                 st.loaded_start = start_secs;
                 st.kiai_ranges.clear();
+                st.replay_player = None;
+                st.replay_fixed = false;
+                st.replay_classic = false;
+                st.replay_mods = 0;
+                st.replay_orig_miss = 0;
+                st.replay_fixed_miss = 0;
+                st.replay_orig_sb = 0;
+                st.replay_fixed_sb = 0;
             }
             self.current_title(set_id, Some(&chosen));
         }
@@ -2140,6 +2179,79 @@ impl App {
             }
         } else {
             self.toast(crate::t!("toast.load_failed"));
+        }
+    }
+
+    /// 从本地曲库索引与个性设置中挑选回放候选列表：
+    /// 指定回放（存在优先） -> 其他本地回放 -> 空列表（Autoplay）。
+    fn pick_replay_paths(&self, set_id: &str, sha2: &str, requested_mods: u32) -> Vec<String> {
+        let pinned = self
+            .settings
+            .set_overrides
+            .get(set_id)
+            .and_then(|ov| ov.replay_for(sha2));
+        if pinned.is_none() && !self.settings.play_replay {
+            return Vec::new();
+        }
+        let all_locals: Vec<crate::lazer::LocalReplay> = self
+            .lib
+            .as_ref()
+            .and_then(|lib| {
+                let set = self.set_idx.get(set_id).and_then(|i| lib.sets.get(*i))?;
+                let bm = set.beatmaps.iter().find(|b| b.sha2 == sha2)?;
+                let key = if set.root.is_none() {
+                    bm.sha2.to_ascii_lowercase()
+                } else {
+                    bm.md5.to_ascii_lowercase()
+                };
+                lib.replays.get(&key).cloned()
+            })
+            .unwrap_or_default();
+        let local_candidates = order_local_replay_paths(
+            &all_locals,
+            requested_mods,
+            self.settings.replay_follow_mods,
+        );
+        crate::settings::resolve_replay_candidates(
+            pinned,
+            self.settings.play_replay,
+            &local_candidates,
+        )
+    }
+
+    /// 切换回放相关设置后，若当前有曲目在播/暂停，则在当前进度无缝重载。
+    fn reload_current_track_inplace(&mut self) {
+        let Some((set_id, sha2, mods)) = self.playing_track.clone() else {
+            return;
+        };
+        let was_playing = self.playing;
+        let was_from_queue = self.playing_from_queue;
+        let (dur, eff_speed) = self.status_dur_and_speed();
+        let cur_secs = interp_progress_secs(
+            self.prog_ms,
+            self.prog_at,
+            std::time::Instant::now(),
+            self.playing,
+            self.awaiting_start,
+            eff_speed,
+            dur,
+        );
+        let start_ms = if dur > 0.0 && cur_secs >= dur - 0.5 {
+            0.0
+        } else {
+            (cur_secs * 1000.0) as f32
+        };
+        self.play_at(
+            &set_id,
+            sha2.as_deref(),
+            mods,
+            start_ms,
+            start_ms == 0.0 && self.settings.start_from_preview,
+            was_from_queue,
+        );
+        if !was_playing {
+            self.playing = false;
+            self.send(json!({"cmd": "pause"}));
         }
     }
 
@@ -2207,7 +2319,7 @@ impl App {
     fn play_index(&mut self, i: usize) {
         let Some(t) = self.queue.get(i).cloned() else { return };
         // 没锁定难度时按策略选一个并写回,保证"实际播什么就是什么"
-        let sha = t.sha2.clone().or_else(|| self.policy_pick(&t.set_id));
+        let sha = t.sha2.clone().or_else(|| self.policy_pick_with_mods(&t.set_id, t.mods));
         if let (Some(sha), Some(entry)) = (sha.clone(), self.queue.get_mut(i)) {
             entry.sha2 = Some(sha);
             self.save_queue();
@@ -2218,9 +2330,103 @@ impl App {
         self.play_at(&t.set_id, sha.as_deref(), t.mods, 0.0, self.settings.start_from_preview, true);
     }
 
-    /// 按难度策略从谱面集里选一个难度 sha2。
-    /// 按指定策略从谱面集里挑一档难度(canonical: 全局策略见 `policy_pick`)。
-    fn pick_with_policy(&self, set_id: &str, policy: crate::playlist::PickPolicy) -> Option<String> {
+    /// 判断某谱面难度是否有可用回放（本地索引回放，或已启用的个性设置里指定的有效回放文件）。
+    fn beatmap_has_replay(
+        &self,
+        set: &crate::lazer::LazerSet,
+        bm: &crate::lazer::LazerBeatmap,
+    ) -> bool {
+        if let Some(lib) = &self.lib {
+            let key = if set.root.is_none() {
+                bm.sha2.to_ascii_lowercase()
+            } else {
+                bm.md5.to_ascii_lowercase()
+            };
+            if lib.replays.get(&key).is_some_and(|list| !list.is_empty()) {
+                return true;
+            }
+        }
+        if let Some(ov) = self.settings.set_overrides.get(&set.id) {
+            if ov.enabled {
+                if let Some(p) = ov
+                    .replay_by_diff
+                    .get(&bm.sha2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if Path::new(p).is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 判断某谱面难度在当前 `requested_mods` 下的回放匹配梯队：
+    /// - `3`：存在指定有效回放文件，或本地存在匹配 `requested_mods` 玩法 Mod 的回放（或 `requested_mods` 无玩法 Mod 且有本地回放）；
+    /// - `2`：曲目带变速 Mod（DT/NC/HT）时，存在原速（1×）且 HR/EZ 一致的回放；
+    /// - `1`：存在其他本地回放，可通过去/加 Mod 合成目标玩法 Mod；
+    /// - `0`：无可用回放。
+    fn beatmap_replay_tier(
+        &self,
+        set: &crate::lazer::LazerSet,
+        bm: &crate::lazer::LazerBeatmap,
+        requested_mods: u32,
+    ) -> u8 {
+        if let Some(ov) = self.settings.set_overrides.get(&set.id) {
+            if ov.enabled {
+                if let Some(p) = ov
+                    .replay_by_diff
+                    .get(&bm.sha2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if Path::new(p).is_file() {
+                        return 3;
+                    }
+                }
+            }
+        }
+        let Some(lib) = &self.lib else {
+            return 0;
+        };
+        let key = if set.root.is_none() {
+            bm.sha2.to_ascii_lowercase()
+        } else {
+            bm.md5.to_ascii_lowercase()
+        };
+        let Some(list) = lib.replays.get(&key) else {
+            return 0;
+        };
+        if list.is_empty() {
+            return 0;
+        }
+        let req = crate::settings::normalize_legacy_mods(requested_mods);
+        let follow = self.settings.replay_follow_mods;
+        if list
+            .iter()
+            .any(|r| replay_matches_gameplay_mods(r.mods, req, follow))
+        {
+            3
+        } else if list
+            .iter()
+            .any(|r| replay_is_speed_fallback(r.mods, req))
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// 按指定策略、优先回放开关与目标 Mods 从谱面集里挑一档难度。
+    fn pick_with_policy_for_mods(
+        &self,
+        set_id: &str,
+        policy: crate::playlist::PickPolicy,
+        prefer_replay: bool,
+        requested_mods: u32,
+    ) -> Option<String> {
         let set = self
             .lib
             .as_ref()
@@ -2228,7 +2434,29 @@ impl App {
         if set.beatmaps.is_empty() {
             return None;
         }
-        Some(crate::playlist::pick_diff(set, policy).sha2.clone())
+        let picked = if prefer_replay {
+            crate::playlist::pick_diff_by_tier(set, policy, |b| {
+                self.beatmap_replay_tier(set, b, requested_mods)
+            })
+        } else {
+            crate::playlist::pick_diff(set, policy)
+        };
+        Some(picked.sha2.clone())
+    }
+
+    /// 按指定策略与“优先有回放”开关从谱面集里挑一档难度。
+    fn pick_with_policy_ex(
+        &self,
+        set_id: &str,
+        policy: crate::playlist::PickPolicy,
+        prefer_replay: bool,
+    ) -> Option<String> {
+        self.pick_with_policy_for_mods(set_id, policy, prefer_replay, 0)
+    }
+
+    /// 按指定策略从谱面集里挑一档难度(canonical: 全局策略见 `policy_pick`)。
+    fn pick_with_policy(&self, set_id: &str, policy: crate::playlist::PickPolicy) -> Option<String> {
+        self.pick_with_policy_ex(set_id, policy, self.settings.prefer_replay_diff)
     }
 
     /// 批量/多选弹窗的初始难度策略:沿用全局难度设置。
@@ -2240,13 +2468,18 @@ impl App {
         }
     }
 
+    fn policy_pick_with_mods(&self, set_id: &str, requested_mods: u32) -> Option<String> {
+        let policy = crate::playlist::policy_of(self.settings.target_star);
+        self.pick_with_policy_for_mods(
+            set_id,
+            policy,
+            self.settings.prefer_replay_diff,
+            requested_mods,
+        )
+    }
+
     fn policy_pick(&self, set_id: &str) -> Option<String> {
-        let policy = match self.settings.target_star {
-            None => crate::playlist::PickPolicy::Hardest,
-            Some(t) if t < 0.0 => crate::playlist::PickPolicy::Easiest,
-            Some(t) => crate::playlist::PickPolicy::Custom(t),
-        };
-        self.pick_with_policy(set_id, policy)
+        self.policy_pick_with_mods(set_id, 0)
     }
 
     fn toggle_pause(&mut self) {
@@ -2790,20 +3023,9 @@ impl App {
 
     fn add_to_queue(&mut self, set_id: &str) {
         let Some(r) = self.all_rows.iter().find(|r| r.set_id == set_id) else { return };
-        // 快速加入按全局难度设置(难度不再单独设置)
-        let policy = match self.settings.target_star {
-            None => crate::playlist::PickPolicy::Hardest,
-            Some(t) if t < 0.0 => crate::playlist::PickPolicy::Easiest,
-            Some(t) => crate::playlist::PickPolicy::Custom(t),
-        };
-        let sha2 = self
-            .lib
-            .as_ref()
-            .and_then(|l| self.set_idx.get(set_id).and_then(|i| l.sets.get(*i)))
-            .filter(|set| !set.beatmaps.is_empty())
-            .map(|set| Some(crate::playlist::pick_diff(set, policy).sha2.clone()))
-            .unwrap_or(None);
+        // 快速加入按全局难度设置(含优先回放附加项 + quick_mods 匹配)
         let mods = self.settings.quick_mods;
+        let sha2 = self.policy_pick_with_mods(set_id, mods);
         let len = self.set_length_ms(set_id, sha2.as_deref());
         if let Some(t) = self.queue.iter_mut().find(|t| t.set_id == set_id) {
             t.sha2 = sha2;
@@ -2833,7 +3055,7 @@ impl App {
 
     /// 把当前筛选结果全部加入播放列表:新条目追加,已存在条目原位更新,
     /// 使用确认框里选的 mods 与难度策略(每个谱面集按该策略各挑一档)。
-    fn add_filtered_with_mods(&mut self, mods: u32, diff: BatchDiff) {
+    fn add_filtered_with_mods(&mut self, mods: u32, diff: BatchDiff, prefer_replay: bool) {
         let policy = match diff {
             BatchDiff::Hardest => crate::playlist::PickPolicy::Hardest,
             BatchDiff::Easiest => crate::playlist::PickPolicy::Easiest,
@@ -2844,7 +3066,7 @@ impl App {
         let mut updated = 0usize;
         for id in ids {
             let Some(r) = self.all_rows.iter().find(|r| r.set_id == id) else { continue };
-            let sha2 = self.pick_with_policy(&id, policy);
+            let sha2 = self.pick_with_policy_for_mods(&id, policy, prefer_replay, mods);
             let len = self.set_length_ms(&id, sha2.as_deref());
             // 已存在的条目原位更新(位置不变),不跳过 —— 后加入的导入
             // 可以刷新已有条目的难度/mods,统计里区分新增与更新。
@@ -3286,6 +3508,18 @@ impl App {
             "start_from_preview" => {
                 self.settings.start_from_preview = !self.settings.start_from_preview;
                 self.send(json!({"cmd": "set_start_from_preview", "on": self.settings.start_from_preview}));
+            }
+            "play_replay" => {
+                self.settings.play_replay = !self.settings.play_replay;
+                self.reload_current_track_inplace();
+            }
+            "replay_auto_fix" => {
+                self.settings.replay_auto_fix = !self.settings.replay_auto_fix;
+                self.reload_current_track_inplace();
+            }
+            "replay_follow_mods" => {
+                self.settings.replay_follow_mods = !self.settings.replay_follow_mods;
+                self.reload_current_track_inplace();
             }
             "loop_playback" => {
                 self.settings.loop_playback = !self.settings.loop_playback;
@@ -4351,6 +4585,27 @@ impl App {
                     self.settings.start_from_preview,
                     from_queue,
                 );
+            } else if self.settings.play_replay {
+                // 启动自动播放在曲库扫描完成前就发过 Load（当时还没有回放索引）；
+                // 曲库就绪后若当前曲目存在本地玩家回放，立即无缝升级为回放播放。
+                if let Some((set_id, sha2, mods)) = self.playing_track.clone() {
+                    let already_replay = self
+                        .status
+                        .lock()
+                        .ok()
+                        .is_some_and(|st| st.replay_player.is_some());
+                    if !already_replay {
+                        let sha = sha2
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.settings.lazer_sha2.as_deref())
+                            .unwrap_or("");
+                        if !sha.is_empty() && !self.pick_replay_paths(&set_id, sha, mods).is_empty()
+                        {
+                            self.reload_current_track_inplace();
+                        }
+                    }
+                }
             }
             dirty = true;
         }
@@ -4381,6 +4636,14 @@ impl App {
                         self.toast(crate::tf!("fmt.torus_invalid", err = err));
                     }
                     self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
+                }
+                Field::OvReplay => {
+                    if let Some(ed) = self.overrides.as_mut() {
+                        ed.ov.enabled = true;
+                        ed.ov.set_replay_for(ed.sha2.as_deref(), Some(text));
+                    }
+                    dirty = true;
+                    continue;
                 }
                 _ => {}
             }
@@ -4662,6 +4925,107 @@ fn tri_value(key: &str) -> Option<bool> {
     }
 }
 
+const GAMEPLAY_EZ: u32 = 1 << 1;
+const GAMEPLAY_HR: u32 = 1 << 4;
+const GAMEPLAY_DT: u32 = 1 << 6;
+const GAMEPLAY_HT: u32 = 1 << 8;
+const GAMEPLAY_NC: u32 = 1 << 9;
+const GAMEPLAY_MOD_MASK: u32 = GAMEPLAY_HR | GAMEPLAY_EZ | GAMEPLAY_DT | GAMEPLAY_HT | GAMEPLAY_NC;
+
+fn gameplay_rate_bucket(m: u32) -> u8 {
+    if m & (GAMEPLAY_DT | GAMEPLAY_NC) != 0 {
+        2
+    } else if m & GAMEPLAY_HT != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn replay_matches_gameplay_mods(
+    replay_mods: u32,
+    requested_mods: u32,
+    follow_replay_mods: bool,
+) -> bool {
+    let req = crate::settings::normalize_legacy_mods(requested_mods);
+    if follow_replay_mods && req & GAMEPLAY_MOD_MASK == 0 {
+        return true;
+    }
+    (replay_mods & GAMEPLAY_HR == req & GAMEPLAY_HR)
+        && (replay_mods & GAMEPLAY_EZ == req & GAMEPLAY_EZ)
+        && gameplay_rate_bucket(replay_mods) == gameplay_rate_bucket(req)
+}
+
+/// 当曲目请求了变速 Mod（DT/NC/HT）时，原速（1×）且 HR/EZ 一致的回放可作为第二候选。
+fn replay_is_speed_fallback(replay_mods: u32, requested_mods: u32) -> bool {
+    let req = crate::settings::normalize_legacy_mods(requested_mods);
+    gameplay_rate_bucket(req) != 0
+        && gameplay_rate_bucket(replay_mods) == 0
+        && (replay_mods & GAMEPLAY_HR == req & GAMEPLAY_HR)
+        && (replay_mods & GAMEPLAY_EZ == req & GAMEPLAY_EZ)
+}
+
+/// 计算本地回放与目标玩法 Mod 之间的改写代价（越小越优先）：
+/// - `follow_replay_mods == true` 且 `req` 无玩法 Mod 时一律返回 `0`（保持原始顺序，遵循回放自带 Mods）；
+/// - `follow_replay_mods == false` 且 `req` 为 NM 时，原生 NM 为 `0`，其余回放按剥离代价排序；
+/// - 速度差异：同档 `0`，1× 适配变速 `1`，其他变速互转 `2`；
+/// - 几何/难度差异：HR/EZ 一致 `0`，仅 EZ 不同 `3`，仅 HR 不同（需垂直翻转轨迹）`4`，HR↔EZ `5`。
+fn replay_gameplay_distance(
+    replay_mods: u32,
+    requested_mods: u32,
+    follow_replay_mods: bool,
+) -> u8 {
+    let req = crate::settings::normalize_legacy_mods(requested_mods);
+    if follow_replay_mods && req & GAMEPLAY_MOD_MASK == 0 {
+        return 0;
+    }
+    let rb = gameplay_rate_bucket(replay_mods);
+    let tb = gameplay_rate_bucket(req);
+    let speed_pen = if rb == tb {
+        0
+    } else if rb == 0 && tb != 0 {
+        1
+    } else {
+        2
+    };
+    let r_hr = replay_mods & GAMEPLAY_HR != 0;
+    let r_ez = replay_mods & GAMEPLAY_EZ != 0;
+    let t_hr = req & GAMEPLAY_HR != 0;
+    let t_ez = req & GAMEPLAY_EZ != 0;
+    let diff_pen = if (r_hr, r_ez) == (t_hr, t_ez) {
+        0
+    } else if r_hr == t_hr {
+        3
+    } else if r_ez == t_ez {
+        4
+    } else {
+        5
+    };
+    speed_pen + diff_pen
+}
+
+/// 对本地回放按当前目标 Mods 稳定排序：
+/// 原生匹配最前，其次为改写代价最小的回放（去/加 Mods 兜底），同分保持原始分数/时间顺序。
+fn order_local_replay_paths(
+    all_locals: &[crate::lazer::LocalReplay],
+    requested_mods: u32,
+    follow_replay_mods: bool,
+) -> Vec<String> {
+    let mut ranked: Vec<(u8, usize, &str)> = all_locals
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            (
+                replay_gameplay_distance(r.mods, requested_mods, follow_replay_mods),
+                i,
+                r.path.as_str(),
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|&(d, i, _)| (d, i));
+    ranked.into_iter().map(|(_, _, p)| p.to_string()).collect()
+}
+
 fn mods_label(bits: u32) -> String {
     let on: Vec<&str> = MOD_CHOICES
         .iter()
@@ -4669,6 +5033,42 @@ fn mods_label(bits: u32) -> String {
         .map(|(n, _)| *n)
         .collect();
     if on.is_empty() { crate::t!("label.none").to_string() } else { on.join("+") }
+}
+
+/// 顶栏回放标志用的 Mod 简称（无 Mod 返回 `None`；`PF` 覆盖 `SD`，`NC` 覆盖 `DT`）。
+fn replay_mods_label(bits: u32) -> Option<String> {
+    use crate::settings::VisualMods;
+    const NF: u32 = 1 << 0;
+    const EZ: u32 = 1 << 1;
+    const HR: u32 = 1 << 4;
+    const SD: u32 = 1 << 5;
+    const DT: u32 = 1 << 6;
+    const HT: u32 = 1 << 8;
+    const NC: u32 = 1 << 9;
+    const SO: u32 = 1 << 12;
+    const PF: u32 = 1 << 14;
+    let mut parts: Vec<&str> = Vec::new();
+    if bits & EZ != 0 { parts.push("EZ"); }
+    if bits & NF != 0 { parts.push("NF"); }
+    if bits & HT != 0 { parts.push("HT"); }
+    if bits & VisualMods::MOD_HD != 0 { parts.push("HD"); }
+    if bits & VisualMods::MOD_TC != 0 { parts.push("TC"); }
+    if bits & HR != 0 { parts.push("HR"); }
+    if bits & PF != 0 {
+        parts.push("PF");
+    } else if bits & SD != 0 {
+        parts.push("SD");
+    }
+    if bits & NC != 0 {
+        parts.push("NC");
+    } else if bits & DT != 0 {
+        parts.push("DT");
+    }
+    if bits & VisualMods::MOD_FL != 0 { parts.push("FL"); }
+    if bits & VisualMods::MOD_BL != 0 { parts.push("BL"); }
+    if bits & VisualMods::MOD_NS != 0 { parts.push("NS"); }
+    if bits & SO != 0 { parts.push("SO"); }
+    (!parts.is_empty()).then(|| parts.join("+"))
 }
 
 fn pick_text(a: &str, b: &str, unicode: bool) -> String {
@@ -4963,11 +5363,30 @@ fn spawn_wallpaper(status: Arc<Mutex<PlayStatus>>) -> Option<crate::ctl::ChildCt
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let replay_player = v["replayPlayer"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        let replay_fixed = v["replayFixed"].as_bool().unwrap_or(false);
+                        let replay_classic = v["replayClassic"].as_bool().unwrap_or(false);
+                        let replay_mods = v["mods"].as_u64().unwrap_or(0) as u32;
+                        let replay_orig_miss = v["replayOrigMiss"].as_u64().unwrap_or(0) as u32;
+                        let replay_fixed_miss = v["replayFixedMiss"].as_u64().unwrap_or(0) as u32;
+                        let replay_orig_sb = v["replayOrigSb"].as_u64().unwrap_or(0) as u32;
+                        let replay_fixed_sb = v["replayFixedSb"].as_u64().unwrap_or(0) as u32;
                         if let Ok(mut st) = status.lock() {
                             st.duration = v["durationMs"].as_f64().unwrap_or(0.0) / 1000.0;
                             st.loaded_start = start_secs;
                             st.t = start_secs;
                             st.kiai_ranges = kiai_ranges;
+                            st.replay_player = replay_player;
+                            st.replay_fixed = replay_fixed;
+                            st.replay_classic = replay_classic;
+                            st.replay_mods = replay_mods;
+                            st.replay_orig_miss = replay_orig_miss;
+                            st.replay_fixed_miss = replay_fixed_miss;
+                            st.replay_orig_sb = replay_orig_sb;
+                            st.replay_fixed_sb = replay_fixed_sb;
                             st.load_seq = st.load_seq.wrapping_add(1);
                         }
                     }
@@ -5322,6 +5741,38 @@ impl Render for App {
             )
             .child(div().flex_1())
             .child(div().text_xs().text_color(rgb(pal().dim)).child(self.status_line.clone()))
+            // 正在播放玩家回放时在顶栏显示常驻状态标志（区分 stable/lazer、优化/原始 与 Mods）
+            .children({
+                let info = self.status.lock().ok().and_then(|st| {
+                    st.replay_player
+                        .clone()
+                        .map(|p| (p, st.replay_classic, st.replay_fixed, st.replay_mods))
+                });
+                info.map(|(player, classic, fixed, mods)| {
+                    let mode = if classic { "stable" } else { "lazer" };
+                    let mut text = if fixed {
+                        crate::tf!("fmt.replay_status_fixed", player = player, mode = mode)
+                    } else {
+                        crate::tf!("fmt.replay_status_raw", player = player, mode = mode)
+                    };
+                    if let Some(m) = replay_mods_label(mods) {
+                        text.push_str(" · ");
+                        text.push_str(&m);
+                    }
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgb(pal().accent))
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .whitespace_nowrap()
+                        .child(text)
+                })
+            })
             // 运行状态靠右,紧挨「关于」左边
             .child({
                 let running = self.child.is_some();
@@ -5809,7 +6260,8 @@ impl App {
                 }
             }
             DropKind::OvStoryboard | DropKind::OvHitsound
-            | DropKind::OvBeatmapHitsounds | DropKind::OvGameplayHidden => {
+            | DropKind::OvBeatmapHitsounds | DropKind::OvGameplayHidden
+            | DropKind::OvReplayAutoFix => {
                 if let Some(ed) = self.overrides.as_mut() {
                     let v = tri_value(&value);
                     match kind {
@@ -5817,8 +6269,17 @@ impl App {
                         DropKind::OvHitsound => ed.ov.hitsound = v,
                         DropKind::OvBeatmapHitsounds => ed.ov.beatmap_hitsounds = v,
                         DropKind::OvGameplayHidden => ed.ov.gameplay_hidden = v,
+                        DropKind::OvReplayAutoFix => ed.ov.replay_auto_fix = v,
                         _ => {}
                     }
+                }
+            }
+            DropKind::OvReplay => {
+                if let Some(ed) = self.overrides.as_mut() {
+                    ed.ov.set_replay_for(
+                        ed.sha2.as_deref(),
+                        (!value.is_empty()).then_some(value),
+                    );
                 }
             }
         }
@@ -6402,6 +6863,30 @@ impl App {
                                 cx.notify();
                             })),
                     )
+                    .child(
+                        div()
+                            .id("rp-toggle")
+                            .w(px(104.0))
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|st| st.bg(rgb(pal().ctl_hover)))
+                            .bg(if self.replay_only { rgb(pal().accent) } else { rgb(pal().ctl) })
+                            .text_color(if self.replay_only { rgb(0xffffff) } else { rgb(pal().text) })
+                            .text_sm()
+                            .child(crate::t!("library.replay_only"))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.replay_only = !this.replay_only;
+                                this.apply_filter();
+                                cx.notify();
+                            })),
+                    )
                     .child(self.dropdown_w(DropKind::Collection, self.settings.collection.clone().unwrap_or_default(), {
                             let mut opts = vec![("".to_string(), crate::t!("library.all_maps").to_string())];
                             opts.extend(self.collections.iter().map(|c| (c.clone(), c.clone())));
@@ -6422,12 +6907,13 @@ impl App {
                             queue_index: None,
                             bulk: None,
                             batch: Some(n),
-                            // 默认跟当前「难度」设置一致,可在弹窗里改
+                            // 默认跟当前「难度」设置一致,可在弹窗里改;优先选用有回放默认勾选
                             batch_diff: match this.settings.target_star {
                                 None => BatchDiff::Hardest,
                                 Some(t) if t < 0.0 => BatchDiff::Easiest,
                                 Some(t) => BatchDiff::Custom(t.clamp(0.5, 12.0)),
                             },
+                            prefer_replay: true,
                         });
                     })),
             );
@@ -6920,6 +7406,7 @@ impl App {
                         bulk: None,
                         batch: None,
                         batch_diff: BatchDiff::Hardest,
+                        prefer_replay: this.settings.prefer_replay_diff,
                     });
                     cx.notify();
                 });
@@ -6997,7 +7484,22 @@ impl App {
                             } else {
                                 None
                             })
-                            .child(star_badge(r.star)),
+                            .child(star_badge(r.star))
+                            .children(if r.has_replay {
+                                Some(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded_sm()
+                                        .bg(rgb(pal().accent))
+                                        .text_xs()
+                                        .text_color(rgb(0xffffff))
+                                        .child("RP"),
+                                )
+                            } else {
+                                None
+                            }),
                     )
                     .child(
                         div()
@@ -7116,6 +7618,7 @@ impl App {
                                 bulk: None,
                                 batch: None,
                                 batch_diff: BatchDiff::Hardest,
+                                prefer_replay: this.settings.prefer_replay_diff,
                             });
                             cx.notify();
                         });
@@ -7209,6 +7712,35 @@ impl App {
                         ("CS / HP".to_string(), format!("{:.1} / {:.1}", b.map(|x| x.cs).unwrap_or(0.0), b.map(|x| x.hp).unwrap_or(0.0))),
                         (crate::t!("info.set_id").to_string(), if set.online_id > 0 { set.online_id.to_string() } else { "—".to_string() }),
                         ("Beatmap ID".to_string(), b.map(|x| if x.online_id > 0 { x.online_id.to_string() } else { "—".to_string() }).unwrap_or_else(|| "—".to_string())),
+                        (
+                            crate::t!("info.replay").to_string(),
+                            b.and_then(|bm| {
+                                let key = if set.root.is_none() {
+                                    bm.sha2.to_ascii_lowercase()
+                                } else {
+                                    bm.md5.to_ascii_lowercase()
+                                };
+                                self.lib
+                                    .as_ref()
+                                    .and_then(|l| l.replays.get(&key))
+                                    .filter(|list| !list.is_empty())
+                                    .map(|list| {
+                                        let best = &list[0];
+                                        let player = if best.player.is_empty() {
+                                            "?"
+                                        } else {
+                                            best.player.as_str()
+                                        };
+                                        crate::tf!(
+                                            "fmt.replay_info",
+                                            player = player,
+                                            acc = format!("{:.2}", best.accuracy * 100.0),
+                                            n = list.len()
+                                        )
+                                    })
+                            })
+                            .unwrap_or_else(|| crate::t!("label.none").to_string()),
+                        ),
                     ],
                     set.tags.clone(),
                     self.settings.set_overrides.contains_key(id),
@@ -8320,6 +8852,9 @@ impl App {
             .child(self.toggle_row(crate::t!("settings.quick_add"), s.quick_add, "quick_add", cx))
             .child(self.toggle_row(crate::t!("settings.dblclick_add"), s.dblclick_add, "dblclick_add", cx))
             .child(self.toggle_row(crate::t!("settings.start_from_preview"), s.start_from_preview, "start_from_preview", cx))
+            .child(self.toggle_row(crate::t!("settings.play_replay"), s.play_replay, "play_replay", cx))
+            .child(self.toggle_row(crate::t!("settings.replay_auto_fix"), s.replay_auto_fix, "replay_auto_fix", cx))
+            .child(self.toggle_row(crate::t!("settings.replay_follow_mods"), s.replay_follow_mods, "replay_follow_mods", cx))
             // 难度不再单独成行:统一在「默认快速加入选项」里设置
             .child(
                 div()
@@ -8348,11 +8883,15 @@ impl App {
                                 } else {
                                     mods_label(s.quick_mods)
                                 };
-                                let diff = match s.target_star {
+                                let mut diff = match s.target_star {
                                     None => crate::t!("diff.hardest").to_string(),
                                     Some(t) if t < 0.0 => crate::t!("diff.easiest").to_string(),
                                     Some(t) => crate::tf!("fmt.closest", star = format!("{t:.1}")),
                                 };
+                                if s.prefer_replay_diff {
+                                    diff.push_str(" · ");
+                                    diff.push_str(crate::t!("diff.prefer_replay_short"));
+                                }
                                 crate::tf!("fmt.quick_mods", mods = mods, diff = diff)
                             })
                             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -8660,6 +9199,43 @@ impl App {
         self.preview = if same { None } else { Some((set_id.to_string(), sha2)) };
     }
 
+    fn resolve_override_diff(&self, set_id: &str, explicit_sha: Option<&str>) -> (Option<String>, Option<String>) {
+        let sha2 = explicit_sha
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                self.preview
+                    .as_ref()
+                    .and_then(|(pid, s)| (pid == set_id).then(|| s.clone()).flatten())
+            })
+            .or_else(|| {
+                self.playing_track
+                    .as_ref()
+                    .and_then(|(pid, s, _)| (pid == set_id).then(|| s.clone()).flatten())
+            })
+            .or_else(|| {
+                self.settings
+                    .lazer_sha2
+                    .clone()
+                    .filter(|_| self.settings.lazer_set.as_deref() == Some(set_id))
+            })
+            .or_else(|| {
+                self.queue
+                    .iter()
+                    .find(|t| t.set_id == set_id)
+                    .and_then(|t| t.sha2.clone())
+            })
+            .or_else(|| self.policy_pick(set_id));
+        let diff_name = sha2.as_deref().and_then(|sha| {
+            self.lib
+                .as_ref()
+                .and_then(|l| self.set_idx.get(set_id).and_then(|i| l.sets.get(*i)))
+                .and_then(|set| set.beatmaps.iter().find(|b| b.sha2 == sha))
+                .map(|b| b.name.clone())
+        });
+        (sha2, diff_name)
+    }
+
     fn open_overrides(&mut self) {
         let set_id = self
             .current_set_id()
@@ -8668,8 +9244,9 @@ impl App {
             self.toast(crate::t!("library.pick_first"));
             return;
         };
+        let (sha2, diff_name) = self.resolve_override_diff(&set_id, None);
         let ov = self.settings.set_overrides.get(&set_id).cloned().unwrap_or_default();
-        self.overrides = Some(OverrideEdit { set_id, ov });
+        self.overrides = Some(OverrideEdit { set_id, sha2, diff_name, ov });
     }
 
     fn save_overrides(&mut self) {
@@ -8681,12 +9258,9 @@ impl App {
             self.settings.set_overrides.remove(&ed.set_id);
         }
         self.persist();
-        // 正在播这首就重播,让新覆盖立即生效
-        let playing = self.queue.get(self.pos).map(|t| t.set_id == ed.set_id).unwrap_or(false)
-            || self.settings.lazer_set.as_deref() == Some(ed.set_id.as_str());
-        if playing && !self.queue.is_empty() {
-            let i = self.pos.min(self.queue.len() - 1);
-            self.play_index(i);
+        // 正在播这首就原地重播,让新覆盖(含指定回放)立即生效
+        if self.playing_track.as_ref().is_some_and(|(id, _, _)| id == &ed.set_id) {
+            self.reload_current_track_inplace();
         }
         self.toast(if self.settings.set_overrides.contains_key(&ed.set_id) {
             crate::t!("override.enabled_this")
@@ -8699,11 +9273,8 @@ impl App {
         let Some(ed) = self.overrides.take() else { return };
         self.settings.set_overrides.remove(&ed.set_id);
         self.persist();
-        let playing = self.queue.get(self.pos).map(|t| t.set_id == ed.set_id).unwrap_or(false)
-            || self.settings.lazer_set.as_deref() == Some(ed.set_id.as_str());
-        if playing && !self.queue.is_empty() {
-            let i = self.pos.min(self.queue.len() - 1);
-            self.play_index(i);
+        if self.playing_track.as_ref().is_some_and(|(id, _, _)| id == &ed.set_id) {
+            self.reload_current_track_inplace();
         }
         self.toast(crate::t!("toast.global_restored"));
     }
@@ -8716,6 +9287,21 @@ impl App {
             Field::LazerDir => self.settings.lazer_dir.clone(),
             Field::StableDir => self.settings.stable_dir.clone(),
             Field::TorusDir => self.settings.torus_dir.clone(),
+            Field::OvReplay => self.overrides.as_ref().and_then(|ed| {
+                let sha = ed.sha2.as_deref().unwrap_or("");
+                ed.ov
+                    .replay_for(sha)
+                    .or_else(|| {
+                        if !sha.is_empty() {
+                            ed.ov.replay_by_diff.get(sha).map(String::as_str)
+                        } else {
+                            None
+                        }
+                    })
+                    .or(ed.ov.replay_path.as_deref())
+                    .and_then(|p| Path::new(p).parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+            }),
             _ => None,
         }
         .map(PathBuf::from)
@@ -8736,6 +9322,7 @@ impl App {
             }
             let picked = match field {
                 Field::Ffmpeg | Field::Ffprobe => dialog.pick_file(),
+                Field::OvReplay => dialog.add_filter("osu! replay", &["osr"]).pick_file(),
                 _ => dialog.pick_folder(),
             };
             if let Some(p) = picked {
@@ -9217,6 +9804,7 @@ impl App {
                     .id(gpui::ElementId::Name(format!("tg{kind}").into()))
                     .px_2()
                     .rounded_md()
+                    .cursor_pointer()
                     .bg(if on { rgb(pal().accent) } else { rgb(pal().ctl) })
                     .child(if on { crate::t!("label.on") } else { crate::t!("label.off") })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -9821,26 +10409,13 @@ impl App {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(160.0))
+                            .min_w(px(140.0))
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_sm()
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .overflow_hidden()
-                                            .text_color(rgb(pal().text))
-                                            .child(now),
-                                    ),
-                            ),
+                            .text_sm()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_color(rgb(pal().text))
+                            .child(now),
                     )
                     // 倍率跟在封面 + 题头后面(原先排在难度框和封面之间)
                     .child(self.dropdown_w(
@@ -9977,7 +10552,7 @@ impl App {
                         // 批量跨谱面集:没有单一难度可选(按策略为每首挑一档)
                         None
                     } else {
-                        let beatmaps: Vec<(String, String, f64)> = self
+                        let beatmaps: Vec<(String, String, f64, bool)> = self
                             .lib
                             .as_ref()
                             .and_then(|l| self.set_idx.get(&dlg.set_id).and_then(|i| l.sets.get(*i)))
@@ -9986,7 +10561,14 @@ impl App {
                                     set.beatmaps.iter().collect();
                                 bs.sort_by(|a, b| a.star_rating.total_cmp(&b.star_rating));
                                 bs.into_iter()
-                                    .map(|b| (b.sha2.clone(), b.name.clone(), b.star_rating))
+                                    .map(|b| {
+                                        (
+                                            b.sha2.clone(),
+                                            b.name.clone(),
+                                            b.star_rating,
+                                            self.beatmap_has_replay(set, b),
+                                        )
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -10006,7 +10588,7 @@ impl App {
                                             .flex_row()
                                             .flex_wrap()
                                             .gap_1()
-                                            .children(beatmaps.into_iter().map(|(sha, name, star)| {
+                                            .children(beatmaps.into_iter().map(|(sha, name, star, has_rp)| {
                                                 let on = cur.as_deref() == Some(sha.as_str());
                                                 let s2 = sha.clone();
                                                 div()
@@ -10027,6 +10609,25 @@ impl App {
                                                     .text_xs()
                                                     .child(format!("★{:.2}", star))
                                                     .child(name)
+                                                    .children(if has_rp {
+                                                        Some(
+                                                            div()
+                                                                .flex_none()
+                                                                .px_1()
+                                                                .py(px(0.5))
+                                                                .rounded_sm()
+                                                                .bg(if on {
+                                                                    rgba(0xffffff33).into()
+                                                                } else {
+                                                                    gpui::Hsla::from(rgb(pal().accent))
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(rgb(0xffffff))
+                                                                .child("RP"),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    })
                                                     .on_click(cx.listener(move |this, _e, _w, cx| {
                                                         if let Some(d) = this.mods_dialog.as_mut() {
                                                             d.sha2 = Some(s2.clone());
@@ -10104,6 +10705,46 @@ impl App {
                                         } else {
                                             None
                                         }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("bd-prefer-replay")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .text_xs()
+                                                        .cursor_pointer()
+                                                        .hover(|st| st.bg(rgb(pal().ctl_hover)))
+                                                        .bg(if dlg.prefer_replay {
+                                                            rgb(pal().accent)
+                                                        } else {
+                                                            rgb(pal().ctl)
+                                                        })
+                                                        .text_color(if dlg.prefer_replay {
+                                                            rgb(0xffffff)
+                                                        } else {
+                                                            rgb(pal().text)
+                                                        })
+                                                        .child(crate::t!("diff.prefer_replay"))
+                                                        .on_click(cx.listener(|this, _e, _w, cx| {
+                                                            if let Some(d) = this.mods_dialog.as_mut() {
+                                                                d.prefer_replay = !d.prefer_replay;
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
                                 ),
                         )
                     } else {
@@ -10120,7 +10761,7 @@ impl App {
                             .child(self.small_btn(if is_batch { crate::t!("btn.add") } else { crate::t!("btn.ok") }, cx, |this, _| {
                                 if let Some(d) = this.mods_dialog.take() {
                                     if d.batch.is_some() {
-                                        this.add_filtered_with_mods(d.mods, d.batch_diff);
+                                        this.add_filtered_with_mods(d.mods, d.batch_diff, d.prefer_replay);
                                         return;
                                     }
                                     match d.queue_index {
@@ -10156,7 +10797,14 @@ impl App {
                                                         .queue
                                                         .get(*i)
                                                         .map(|t| t.set_id.clone())
-                                                        .and_then(|id| this.pick_with_policy(&id, policy));
+                                                        .and_then(|id| {
+                                                            this.pick_with_policy_for_mods(
+                                                                &id,
+                                                                policy,
+                                                                d.prefer_replay,
+                                                                d.mods,
+                                                            )
+                                                        });
                                                     if let Some(t) = this.queue.get_mut(*i) {
                                                         t.mods = d.mods;
                                                         if let Some(sha) = sha {
@@ -10412,6 +11060,46 @@ impl App {
                                             .child(format!("★{:.1}", star))
                                             .into_any_element()
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id("qp-prefer-replay")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|st| st.bg(rgb(pal().ctl_hover)))
+                                                    .bg(if self.settings.prefer_replay_diff {
+                                                        rgb(pal().accent)
+                                                    } else {
+                                                        rgb(pal().ctl)
+                                                    })
+                                                    .text_color(if self.settings.prefer_replay_diff {
+                                                        rgb(0xffffff)
+                                                    } else {
+                                                        rgb(pal().text)
+                                                    })
+                                                    .child(crate::t!("diff.prefer_replay"))
+                                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                                        this.settings.prefer_replay_diff =
+                                                            !this.settings.prefer_replay_diff;
+                                                        this.persist();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -10921,6 +11609,7 @@ impl App {
                                 bulk: None,
                                 batch: None,
                                 batch_diff: BatchDiff::Hardest,
+                                prefer_replay: this.settings.prefer_replay_diff,
                             });
                         }
                     }
@@ -10932,8 +11621,15 @@ impl App {
                                 .get(&t.set_id)
                                 .cloned()
                                 .unwrap_or_default();
+                            let (sha2, diff_name) =
+                                this.resolve_override_diff(&t.set_id, t.sha2.as_deref());
                             this.preview = Some((t.set_id.clone(), t.sha2.clone()));
-                            this.overrides = Some(OverrideEdit { set_id: t.set_id, ov });
+                            this.overrides = Some(OverrideEdit {
+                                set_id: t.set_id,
+                                sha2,
+                                diff_name,
+                                ov,
+                            });
                         }
                     }
                     "remove" => this.remove_at(single),
@@ -10948,6 +11644,7 @@ impl App {
                                     bulk: Some(selected.clone()),
                                     batch: None,
                                     batch_diff: this.default_batch_diff(),
+                                    prefer_replay: this.settings.prefer_replay_diff,
                                 });
                             }
                         }
@@ -10955,11 +11652,11 @@ impl App {
                     "bulk_hardest" | "bulk_easiest" => {
                         let hardest = action == "bulk_hardest";
                         for i in &selected {
-                            let set_id = match this.queue.get(*i) {
-                                Some(t) => t.set_id.clone(),
+                            let (set_id, mods) = match this.queue.get(*i) {
+                                Some(t) => (t.set_id.clone(), t.mods),
                                 None => continue,
                             };
-                            if let Some(sha) = this.policy_pick_for(&set_id, hardest) {
+                            if let Some(sha) = this.policy_pick_for(&set_id, hardest, mods) {
                                 if let Some(t) = this.queue.get_mut(*i) {
                                     t.sha2 = Some(sha);
                                 }
@@ -10983,20 +11680,18 @@ impl App {
             }))
     }
 
-    fn policy_pick_for(&self, set_id: &str, hardest: bool) -> Option<String> {
+    fn policy_pick_for(&self, set_id: &str, hardest: bool, requested_mods: u32) -> Option<String> {
         let policy = if hardest {
             crate::playlist::PickPolicy::Hardest
         } else {
             crate::playlist::PickPolicy::Easiest
         };
-        let set = self
-            .lib
-            .as_ref()
-            .and_then(|l| self.set_idx.get(set_id).and_then(|i| l.sets.get(*i)))?;
-        if set.beatmaps.is_empty() {
-            return None;
-        }
-        Some(crate::playlist::pick_diff(set, policy).sha2.clone())
+        self.pick_with_policy_for_mods(
+            set_id,
+            policy,
+            self.settings.prefer_replay_diff,
+            requested_mods,
+        )
     }
 
     fn override_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11087,7 +11782,12 @@ impl App {
                     .border_1()
                     .border_color(rgb(pal().line))
                     .child(div().text_lg().child(crate::t!("override.title")))
-                    .child(div().text_xs().text_color(rgb(pal().dim)).child(ed.set_id.clone()))
+                    .child(div().text_xs().text_color(rgb(pal().dim)).child(
+                        match ed.diff_name.as_deref().filter(|s| !s.is_empty()) {
+                            Some(d) => format!("{} · {d}", ed.set_id),
+                            None => ed.set_id.clone(),
+                        },
+                    ))
                     // 启用开关:开 = 强调色,关 = 普通灰
                     .child(
                         div()
@@ -11124,6 +11824,127 @@ impl App {
                     .child(tri_row(crate::t!("settings.hitsound"), DropKind::OvHitsound, ed.ov.hitsound, cx))
                     .child(tri_row(crate::t!("settings.beatmap_hitsounds"), DropKind::OvBeatmapHitsounds, ed.ov.beatmap_hitsounds, cx))
                     .child(tri_row(crate::t!("settings.hide_gameplay"), DropKind::OvGameplayHidden, ed.ov.gameplay_hidden, cx))
+                    // 指定回放：可选本难度本地回放或浏览外部 .osr（缺失时自动回退其他回放 -> Autoplay）
+                    .child({
+                        let sha_key = ed.sha2.as_deref().unwrap_or("");
+                        let cur_pinned = if !sha_key.is_empty() {
+                            ed.ov
+                                .replay_by_diff
+                                .get(sha_key)
+                                .map(String::as_str)
+                                .or(ed.ov.replay_path.as_deref())
+                        } else {
+                            ed.ov.replay_path.as_deref()
+                        }
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                        let mut replay_opts: Vec<(String, String)> = vec![(
+                            String::new(),
+                            crate::t!("override.replay_auto").to_string(),
+                        )];
+                        if let Some(lib) = self.lib.as_ref() {
+                            if let Some(set) =
+                                self.set_idx.get(&ed.set_id).and_then(|i| lib.sets.get(*i))
+                            {
+                                let bm = if !sha_key.is_empty() {
+                                    set.beatmaps.iter().find(|b| b.sha2 == sha_key)
+                                } else {
+                                    None
+                                };
+                                if let Some(bm) = bm {
+                                    let key = if set.root.is_none() {
+                                        bm.sha2.to_ascii_lowercase()
+                                    } else {
+                                        bm.md5.to_ascii_lowercase()
+                                    };
+                                    if let Some(list) = lib.replays.get(&key) {
+                                        for r in list {
+                                            let player = if r.player.is_empty() {
+                                                "?"
+                                            } else {
+                                                r.player.as_str()
+                                            };
+                                            let mode = if r.is_lazer { "lazer" } else { "stable" };
+                                            let acc = format!("{:.2}%", r.accuracy * 100.0);
+                                            let label = if r.mods != 0 {
+                                                format!(
+                                                    "{player} · {acc} · {} ({mode})",
+                                                    mods_label(r.mods)
+                                                )
+                                            } else {
+                                                format!("{player} · {acc} ({mode})")
+                                            };
+                                            replay_opts.push((r.path.clone(), label));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !cur_pinned.is_empty()
+                            && !replay_opts.iter().any(|(v, _)| v == &cur_pinned)
+                        {
+                            let base = Path::new(&cur_pinned)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| cur_pinned.clone());
+                            let label = if Path::new(&cur_pinned).is_file() {
+                                base
+                            } else {
+                                crate::tf!("fmt.override_replay_missing", name = base)
+                            };
+                            replay_opts.insert(1, (cur_pinned.clone(), label));
+                        }
+                        let cur_label = replay_opts
+                            .iter()
+                            .find(|(v, _)| v == &cur_pinned)
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_else(|| crate::t!("override.replay_auto").to_string());
+                        let row = div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(text_c)
+                            .child(crate::t!("override.replay"));
+                        if enabled {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.dropdown_w(
+                                        DropKind::OvReplay,
+                                        cur_pinned,
+                                        replay_opts,
+                                        Some(280.0),
+                                        cx,
+                                    ))
+                                    .child(self.small_btn(
+                                        crate::t!("btn.browse"),
+                                        cx,
+                                        |this, _| this.browse(Field::OvReplay),
+                                    )),
+                            )
+                        } else {
+                            row.opacity(0.45).child(
+                                div()
+                                    .max_w(px(320.0))
+                                    .truncate()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(pal().ctl))
+                                    .child(cur_label),
+                            )
+                        }
+                    })
+                    .child(tri_row(crate::t!("settings.replay_auto_fix"), DropKind::OvReplayAutoFix, ed.ov.replay_auto_fix, cx))
                     // 音效偏移:可跟随全局,也可输入自定义数值
                     .child({
                         let row = div()
@@ -12208,6 +13029,105 @@ mod mods_tests {
         assert_eq!(
             mods_label(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS),
             "TC+BL+NS"
+        );
+    }
+
+    #[test]
+    fn replay_mods_label_formats_cleanly() {
+        assert_eq!(replay_mods_label(0), None);
+        assert_eq!(replay_mods_label(1 << 6), Some("DT".into()));
+        assert_eq!(replay_mods_label((1 << 6) | (1 << 9)), Some("NC".into()));
+        assert_eq!(replay_mods_label((1 << 5) | (1 << 14)), Some("PF".into()));
+        assert_eq!(
+            replay_mods_label((1 << 3) | (1 << 4) | (1 << 6)),
+            Some("HD+HR+DT".into())
+        );
+        assert_eq!(
+            replay_mods_label((1 << 1) | (1 << 12) | crate::settings::VisualMods::MOD_TC),
+            Some("EZ+TC+SO".into())
+        );
+    }
+
+    #[test]
+    fn order_local_replay_paths_prefers_native_then_closest_fallback() {
+        let mk = |path: &str, mods: u32| crate::lazer::LocalReplay {
+            path: path.into(),
+            player: "p".into(),
+            mods,
+            lazer_acronyms: Vec::new(),
+            total_score: 0,
+            accuracy: 1.0,
+            max_combo: 0,
+            date_ms: 0,
+            is_lazer: false,
+        };
+        let nm_dt_ez = vec![mk("nm.osr", 0), mk("dt.osr", GAMEPLAY_DT), mk("ez.osr", GAMEPLAY_EZ)];
+
+        // follow = true + NoMod (0): 保持原始顺序，遵循回放自带 Mods
+        assert_eq!(
+            order_local_replay_paths(&nm_dt_ez, 0, true),
+            vec!["nm.osr", "dt.osr", "ez.osr"]
+        );
+        let dt_hr_nm = vec![mk("dt.osr", GAMEPLAY_DT), mk("hr.osr", GAMEPLAY_HR), mk("nm.osr", 0)];
+        assert_eq!(
+            order_local_replay_paths(&dt_hr_nm, 0, true),
+            vec!["dt.osr", "hr.osr", "nm.osr"]
+        );
+
+        // follow = false + NoMod (0): 原生 NM 最前，其次剥离 DT，最后剥离 HR
+        assert_eq!(
+            order_local_replay_paths(&dt_hr_nm, 0, false),
+            vec!["nm.osr", "dt.osr", "hr.osr"]
+        );
+        assert_eq!(
+            order_local_replay_paths(&[mk("dt.osr", GAMEPLAY_DT)], 0, false),
+            vec!["dt.osr"]
+        );
+
+        // EZ: 原生 EZ 最前，其次 NoMod，最后 DT（永不为空）
+        assert_eq!(
+            order_local_replay_paths(&nm_dt_ez, GAMEPLAY_EZ, true),
+            vec!["ez.osr", "nm.osr", "dt.osr"]
+        );
+        assert_eq!(
+            order_local_replay_paths(&[mk("dt.osr", GAMEPLAY_DT), mk("hr.osr", GAMEPLAY_HR), mk("nm.osr", 0)], GAMEPLAY_EZ, false),
+            vec!["nm.osr", "dt.osr", "hr.osr"]
+        );
+
+        // DT: 原生 DT 第一，NoMod (1x) 第二，HT 第三，HR 最后
+        let dt_order = vec![
+            mk("hr.osr", GAMEPLAY_HR),
+            mk("ht.osr", GAMEPLAY_HT),
+            mk("nm.osr", 0),
+            mk("dt.osr", GAMEPLAY_DT),
+        ];
+        assert_eq!(
+            order_local_replay_paths(&dt_order, GAMEPLAY_DT, true),
+            vec!["dt.osr", "nm.osr", "ht.osr", "hr.osr"]
+        );
+
+        // HT: 原生 1x NoMod 优先于剥离后的 DT；仅有 DT 时也可改写兜底
+        let dt_nm = vec![mk("dt.osr", GAMEPLAY_DT), mk("nm.osr", 0)];
+        assert_eq!(
+            order_local_replay_paths(&dt_nm, GAMEPLAY_HT, true),
+            vec!["nm.osr", "dt.osr"]
+        );
+        assert_eq!(
+            order_local_replay_paths(&[mk("dt.osr", GAMEPLAY_DT)], GAMEPLAY_HT, false),
+            vec!["dt.osr"]
+        );
+
+        // HR|DT: 原生 HR|DT -> HR (1x 同 HR +DT) -> DT (+HR 翻转) -> NoMod -> EZ
+        let hr_dt_pool = vec![
+            mk("ez.osr", GAMEPLAY_EZ),
+            mk("nm.osr", 0),
+            mk("dt.osr", GAMEPLAY_DT),
+            mk("hr.osr", GAMEPLAY_HR),
+            mk("hrdt.osr", GAMEPLAY_HR | GAMEPLAY_DT),
+        ];
+        assert_eq!(
+            order_local_replay_paths(&hr_dt_pool, GAMEPLAY_HR | GAMEPLAY_DT, true),
+            vec!["hrdt.osr", "hr.osr", "dt.osr", "nm.osr", "ez.osr"]
         );
     }
 

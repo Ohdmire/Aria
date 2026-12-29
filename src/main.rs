@@ -19,6 +19,7 @@ mod lazer;
 mod loader;
 mod logging;
 mod playlist;
+mod replay_repair;
 mod settings;
 mod soundtouch;
 mod tray;

@@ -165,6 +165,82 @@ pub struct SetOverride {
     /// 隐藏游玩画面(只留背景与故事板)。None = 跟随全局。
     #[serde(default)]
     pub gameplay_hidden: Option<bool>,
+    /// 是否自动优化回放打击与轨迹。None = 跟随全局。
+    #[serde(default)]
+    pub replay_auto_fix: Option<bool>,
+    /// 谱面集级指定回放路径（未按难度指定时的回退）。
+    #[serde(default)]
+    pub replay_path: Option<String>,
+    /// 按难度 `sha2` 指定的回放路径。
+    #[serde(default)]
+    pub replay_by_diff: HashMap<String, String>,
+}
+
+impl SetOverride {
+    /// 获取某难度实际生效的指定回放路径（未开启个性设置时返回 None）。
+    pub fn replay_for(&self, sha2: &str) -> Option<&str> {
+        if !self.enabled {
+            return None;
+        }
+        if !sha2.is_empty() {
+            if let Some(p) = self.replay_by_diff.get(sha2).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return Some(p);
+            }
+        }
+        self.replay_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 设置或清除某难度的指定回放路径。
+    pub fn set_replay_for(&mut self, sha2: Option<&str>, path: Option<String>) {
+        let cleaned = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(key) = sha2.filter(|s| !s.is_empty()) {
+            match cleaned {
+                Some(p) => {
+                    self.replay_by_diff.insert(key.to_string(), p);
+                }
+                None => {
+                    let had = self.replay_by_diff.remove(key).is_some();
+                    if !had {
+                        self.replay_path = None;
+                    }
+                }
+            }
+        } else {
+            self.replay_path = cleaned;
+        }
+    }
+}
+
+/// 解析回放候选列表，严格遵循回退链：
+/// 指定回放（存在则优先） -> 其他本地回放（去重） -> 空列表（Autoplay）。
+pub fn resolve_replay_candidates(
+    pinned: Option<&str>,
+    global_play_replay: bool,
+    local_candidates: &[String],
+) -> Vec<String> {
+    if let Some(raw) = pinned.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut out = Vec::new();
+        if std::path::Path::new(raw).is_file() {
+            out.push(raw.to_string());
+        }
+        for c in local_candidates {
+            if out.len() >= 6 {
+                break;
+            }
+            if c == raw || out.iter().any(|x| x == c) {
+                continue;
+            }
+            out.push(c.clone());
+        }
+        return out;
+    }
+    if global_play_replay {
+        return local_candidates.iter().take(5).cloned().collect();
+    }
+    Vec::new()
 }
 
 /// 某谱面集实际生效的播放参数(个性设置覆盖后的结果)。
@@ -178,6 +254,8 @@ pub struct EffectiveMedia {
     pub hits_volume: f32,
     /// 隐藏游玩画面:只渲染背景与故事板。
     pub gameplay_hidden: bool,
+    /// 自动优化回放打击与轨迹。
+    pub replay_auto_fix: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +286,15 @@ pub struct Settings {
     /// 使用 `[General] PreviewTime`,缺省或超长回落 40% 位置并提前 30ms)。默认关。
     #[serde(default)]
     pub start_from_preview: bool,
+    /// 优先播放本地玩家回放（存在可用 `.osr` 时替代 Autoplay；默认开）。
+    #[serde(default = "default_true")]
+    pub play_replay: bool,
+    /// 自动优化回放打击时间至最佳（0ms）并修复 Miss 轨迹（默认开）。
+    #[serde(default = "default_true")]
+    pub replay_auto_fix: bool,
+    /// 播放玩家回放时是否遵循回放自身的 Mods（默认开；关闭时强制按目标 Mods 播放，曲目为 NM 时也将 DT 等回放剥离为 NM，HR 切换自动翻转轨迹）。
+    #[serde(default = "default_true")]
+    pub replay_follow_mods: bool,
     /// 顺序/随机播放的来源收藏夹(None = 全部谱面)。
     #[serde(default)]
     pub collection: Option<String>,
@@ -352,6 +439,9 @@ pub struct Settings {
     /// 点播难度目标星数(None = 播最难;Some(x) = 播最接近 x 星的难度)。
     #[serde(default)]
     pub target_star: Option<f64>,
+    /// 自动选难度/加入列表时优先选用有本地回放的难度（附加项，跟随最难/最容易/最接近星级策略）。
+    #[serde(default = "default_true")]
+    pub prefer_replay_diff: bool,
     /// 最近一次使用的「自定义星级」目标值:全局记住,所有"自定义星级"
     /// 入口都读它(缺字段时回退 target_star / quick_star / 5.0)。
     #[serde(default)]
@@ -551,6 +641,9 @@ impl Default for Settings {
             stable_dir: None,
             play_mode: PlayMode::ListOrder,
             start_from_preview: false,
+            play_replay: true,
+            replay_auto_fix: true,
+            replay_follow_mods: true,
             collection: None,
             volume: default_volume(),
             hitsound: default_hitsound(),
@@ -595,6 +688,7 @@ impl Default for Settings {
             debug_window: false,
             fps: 0,
             target_star: None,
+            prefer_replay_diff: true,
             custom_star: None,
             star_min: 0.0,
             star_max: Some(0.0),
@@ -654,12 +748,16 @@ impl Settings {
         let gameplay_hidden = over
             .and_then(|o| o.gameplay_hidden)
             .unwrap_or(self.gameplay_hidden);
+        let replay_auto_fix = over
+            .and_then(|o| o.replay_auto_fix)
+            .unwrap_or(self.replay_auto_fix);
         EffectiveMedia {
             storyboard,
             beatmap_hitsounds,
             bg_opacity: bg_opacity.clamp(0.0, 1.0),
             audio_offset_ms: audio_offset_ms.clamp(-1000.0, 1000.0),
             gameplay_hidden,
+            replay_auto_fix,
             hits_volume: if hitsound {
                 self.hits_volume.clamp(0.0, 1.0)
             } else {
@@ -848,6 +946,79 @@ mod tests {
         assert!(legacy.show_kiai_bar, "缺字段 show_kiai_bar 应回落默认开");
         assert!(!d.start_from_preview, "从预览点起播默认关");
         assert!(!legacy.start_from_preview, "缺字段 start_from_preview 应回落默认关");
+    }
+
+    #[test]
+    fn replay_options_default_on_and_compat() {
+        let d = Settings::default();
+        assert!(d.play_replay, "优先播放玩家回放默认开");
+        assert!(d.replay_auto_fix, "自动优化回放打击与轨迹默认开");
+        assert!(d.replay_follow_mods, "遵循回放 Mods 默认开");
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert!(legacy.play_replay, "缺字段 play_replay 应回落默认开");
+        assert!(legacy.replay_auto_fix, "缺字段 replay_auto_fix 应回落默认开");
+        assert!(legacy.replay_follow_mods, "缺字段 replay_follow_mods 应回落默认开");
+        let mut off = d;
+        off.play_replay = false;
+        off.replay_auto_fix = false;
+        off.replay_follow_mods = false;
+        let json = serde_json::to_string(&off).unwrap();
+        let reread: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!reread.play_replay);
+        assert!(!reread.replay_auto_fix);
+        assert!(!reread.replay_follow_mods);
+    }
+
+    #[test]
+    fn set_override_replay_pinned_and_fallback_chain() {
+        let dir = std::env::temp_dir().join(format!("aria-replay-ov-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pinned_file = dir.join("pinned.osr");
+        std::fs::write(&pinned_file, b"ok").unwrap();
+        let pinned_str = pinned_file.to_string_lossy().into_owned();
+        let missing_str = dir.join("deleted.osr").to_string_lossy().into_owned();
+        let alt1 = "alt1.osr".to_string();
+        let alt2 = "alt2.osr".to_string();
+        let locals = vec![pinned_str.clone(), alt1.clone(), alt2.clone()];
+
+        // 1. 指定回放存在 -> 排首位，后跟去重后的其他本地回放
+        let got = resolve_replay_candidates(Some(&pinned_str), false, &locals);
+        assert_eq!(got, vec![pinned_str.clone(), alt1.clone(), alt2.clone()]);
+
+        // 2. 指定回放已删除 -> 自动跳过并回退到其他本地回放（即使全局回放关闭）
+        let got = resolve_replay_candidates(Some(&missing_str), false, &[alt1.clone(), alt2.clone()]);
+        assert_eq!(got, vec![alt1.clone(), alt2.clone()]);
+
+        // 3. 指定回放已删除且无其他本地回放 -> 空列表（回退 Autoplay）
+        let got = resolve_replay_candidates(Some(&missing_str), true, &[]);
+        assert!(got.is_empty());
+
+        // 4. 未指定回放时跟随全局开关
+        assert_eq!(resolve_replay_candidates(None, true, &locals).len(), 3);
+        assert!(resolve_replay_candidates(None, false, &locals).is_empty());
+
+        // 5. 旧存档缺 replay_path / replay_by_diff 正常反序列化
+        let legacy: SetOverride = serde_json::from_str("{\"enabled\":true}").unwrap();
+        assert!(legacy.replay_for("abc").is_none());
+
+        // 6. SetOverride 按难度读写与清除
+        let mut ov = SetOverride { enabled: true, ..Default::default() };
+        ov.set_replay_for(Some("diff_a"), Some(pinned_str.clone()));
+        assert_eq!(ov.replay_for("diff_a"), Some(pinned_str.as_str()));
+        assert_eq!(ov.replay_for("diff_b"), None);
+        ov.set_replay_for(Some("diff_a"), None);
+        assert_eq!(ov.replay_for("diff_a"), None);
+        // 有谱面集级回退时，清除未单独设置的难度也会清除回退
+        ov.set_replay_for(None, Some(alt1.clone()));
+        assert_eq!(ov.replay_for("diff_b"), Some(alt1.as_str()));
+        ov.set_replay_for(Some("diff_b"), None);
+        assert_eq!(ov.replay_for("diff_b"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1195,11 +1366,13 @@ mod tests {
         s.hits_volume = 0.8;
         s.bg_opacity = 0.7;
         s.audio_offset_ms = 0.0;
+        s.replay_auto_fix = true;
 
         // 无条目 / enabled=false:完全跟随全局
         let base = s.effective_for("s1");
         assert_eq!(base.storyboard, true);
         assert_eq!(base.hits_volume, 0.8);
+        assert!(base.replay_auto_fix);
         s.set_overrides.insert(
             "s1".into(),
             SetOverride {
@@ -1210,6 +1383,8 @@ mod tests {
                 hitsound: Some(false),
                 beatmap_hitsounds: Some(false),
                 gameplay_hidden: Some(true),
+                replay_auto_fix: Some(false),
+                ..Default::default()
             },
         );
         assert_eq!(s.effective_for("s1"), base, "未开启时忽略全部覆盖");
@@ -1223,6 +1398,7 @@ mod tests {
         assert_eq!(over.audio_offset_ms, 120.0);
         assert_eq!(over.hits_volume, 0.0, "关闭打击音效 = 音量 0");
         assert!(over.gameplay_hidden, "覆盖开启隐藏游玩画面");
+        assert!(!over.replay_auto_fix, "覆盖关闭回放优化");
 
         // 只覆盖部分字段:其余仍用全局
         s.set_overrides.insert(
@@ -1236,7 +1412,24 @@ mod tests {
         let partial = s.effective_for("s2");
         assert!(partial.storyboard, "未覆盖 storyboard 跟随全局");
         assert!(!partial.gameplay_hidden, "未覆盖隐藏游玩画面跟随全局");
+        assert!(partial.replay_auto_fix, "未覆盖 replay_auto_fix 跟随全局");
         assert_eq!(partial.bg_opacity, 1.0, "坏值钳位");
         assert_eq!(partial.audio_offset_ms, 0.0);
+    }
+
+    #[test]
+    fn prefer_replay_diff_defaults_true_and_roundtrips() {
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert!(legacy.prefer_replay_diff);
+
+        let mut s = Settings::default();
+        assert!(s.prefer_replay_diff);
+        s.prefer_replay_diff = false;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!back.prefer_replay_diff);
     }
 }

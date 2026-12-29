@@ -105,6 +105,15 @@ pub enum Command {
             /// Anime4K 质量档(s/m/l/vl/ul,缺省 m)。
             #[serde(default = "default_quality")]
             upscale_quality: String,
+            /// 可选玩家回放候选路径（优先使用首个合法且完整的 `.osr`）。
+            #[serde(default)]
+            replay_paths: Vec<String>,
+            /// 是否对玩家回放执行最佳打击时间对齐与 Miss 轨迹修复（默认开）。
+            #[serde(default = "default_on")]
+            replay_auto_fix: bool,
+            /// 是否遵循玩家回放自带的 Mods（默认开；关闭时强制按目标 Mods 播放，NM 时也剥离回放 Mods）。
+            #[serde(default = "default_on")]
+            replay_follow_mods: bool,
         },
     /// 卸载内容并销毁壁纸窗口,恢复桌面原壁纸。
     Unload,
@@ -299,6 +308,27 @@ pub enum Event {
         /// 实际起播时刻(ms;默认 0,开启预览点起播时为 `preview_start_ms`)。
         #[serde(default)]
         start_ms: f32,
+        /// 当前播放的是玩家回放时携带玩家名；Autoplay 时为 None。
+        #[serde(default)]
+        replay_player: Option<String>,
+        /// 当前回放是否启用了自动优化（最佳打击时间 + 轨迹修复）。
+        #[serde(default)]
+        replay_fixed: bool,
+        /// 当前回放是否为 osu!stable (classic) 判定规则。
+        #[serde(default)]
+        replay_classic: bool,
+        /// 原始回放 Miss 数（未优化时为 0）。
+        #[serde(default)]
+        replay_orig_miss: u32,
+        /// 优化后回放 Miss 数（未优化时为 0）。
+        #[serde(default)]
+        replay_fixed_miss: u32,
+        /// 原始回放 SliderBreak 数（未优化时为 0）。
+        #[serde(default)]
+        replay_orig_sb: u32,
+        /// 优化后回放 SliderBreak 数（未优化时为 0）。
+        #[serde(default)]
+        replay_fixed_sb: u32,
     },
     /// 心跳:每秒 + 每次状态变化后上报。
     #[serde(rename_all = "camelCase")]

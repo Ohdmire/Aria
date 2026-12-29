@@ -867,11 +867,27 @@ struct PreparedLoad {
     audio_path: Option<PathBuf>,
     track_duration_ms: f32,
     effective_start: f32,
+    effective_mods: u32,
+    active_replay: Option<ActiveReplay>,
     hs_events: Vec<osu_replay_render::hitsound::HitsoundEvent>,
     loop_events: Vec<osu_replay_render::hitsound::LoopSoundEvent>,
     hs_slots: Vec<(osu_replay_render::hitsound::SampleSlot, bool)>,
     hs_sounds: HashMap<(osu_replay_render::hitsound::SampleSlot, bool), kira::sound::static_sound::StaticSoundData>,
     render_cpu: Option<RenderCpuPrep>,
+}
+
+#[derive(Clone)]
+struct ActiveReplay {
+    path: PathBuf,
+    player: String,
+    auto_fix: bool,
+    follow_mods: bool,
+    track_mods: u32,
+    classic: bool,
+    orig_miss: u32,
+    fixed_miss: u32,
+    orig_sb: u32,
+    fixed_sb: u32,
 }
 
 fn spawn_stdin_reader(
@@ -957,6 +973,12 @@ struct LoadParams {
     upscale: String,
     /// Anime4K 质量档(s/m/l/vl/ul)。
     upscale_quality: String,
+    /// 可选玩家回放候选路径。
+    replay_paths: Vec<String>,
+    /// 是否自动优化回放击打时间与轨迹。
+    replay_auto_fix: bool,
+    /// 是否遵循玩家回放自带的 Mods（关闭时强制按目标 Mods 播放，NM 时也剥离回放 Mods）。
+    replay_follow_mods: bool,
 }
 
 /// 一次加载的谱面来源:普通路径(.osz 解包 / stable 目录)或 lazer 虚拟
@@ -1409,6 +1431,8 @@ struct WallApp {
     forced_visual: VisualMods,
     /// 当前曲目携带的 osu! legacy mod 位（与 `forced_visual` 合并得出实际视觉效果）。
     track_mods: u32,
+    /// 当前正在播放的玩家回放（None = Autoplay）。
+    active_replay: Option<ActiveReplay>,
     /// 超分模式(off / fsr / anime4k):视频实时热切,BG 下次载入。
     upscale: osu_replay_render::UpscaleMode,
     /// 目标显示器 bounds 兜底(None = 主屏;Some = 调用方显式矩形)。
@@ -1602,6 +1626,7 @@ impl WallApp {
             fade_audio: true,
             forced_visual: VisualMods::default(),
             track_mods: 0,
+            active_replay: None,
             upscale: osu_replay_render::UpscaleMode::Off,
             monitor: None,
             monitor_device: None,
@@ -1855,6 +1880,8 @@ impl WallApp {
             audio_path,
             track_duration_ms,
             effective_start,
+            effective_mods,
+            active_replay,
             hs_events,
             loop_events,
             hs_slots,
@@ -1921,7 +1948,7 @@ impl WallApp {
                     self.bg_opacity,
                     self.video_enabled,
                     self.video_hwaccel,
-                    p.visual_mods.resolve_with_track(p.mods),
+                    p.visual_mods.resolve_with_track(effective_mods),
                     self.ffmpeg_bin.as_deref(),
                     self.upscale,
                     effective_start,
@@ -1963,6 +1990,12 @@ impl WallApp {
         // ---- 核心会话接管,同时起播 ----
         // 必须先写入新曲 `game` / `skin` / `source`,再 adopt_render_session 与
         // hot_swap_bg_upscale:否则超分热换会读取上一首的 `game`/`source` 把背景覆盖回旧曲。
+        let next_track_rate = if game_data.rate.is_finite() && game_data.rate > 0.0 {
+            (game_data.rate as f32).clamp(0.05, 16.0)
+        } else {
+            mods_rate(effective_mods)
+        };
+        let next_pitch_preserve = !game_data.nightcore && !game_data.lazer_mods.daycore;
         self.game = Some(Arc::new(game_data));
         self.skin = Some(resolved_skin);
         self.source = Some(source);
@@ -1978,9 +2011,10 @@ impl WallApp {
         self.sb_enabled = p.storyboard;
         self.video_enabled = p.video;
         self.forced_visual = p.visual_mods.normalize();
-        self.track_mods = p.mods;
-        self.track_rate = mods_rate(p.mods);
-        self.pitch_preserve = p.mods & MOD_NC == 0;
+        self.track_mods = effective_mods;
+        self.active_replay = active_replay;
+        self.track_rate = next_track_rate;
+        self.pitch_preserve = next_pitch_preserve;
         self.track_duration_ms = track_duration_ms;
         self.clock = Clock::new(effective_start, self.track_rate * p.speed.clamp(0.05, 16.0));
         if pause_after {
@@ -2049,9 +2083,16 @@ impl WallApp {
             duration_ms: duration,
             widescreen: true,
             has_audio,
-            mods: p.mods,
+            mods: effective_mods,
             kiai_ranges,
             start_ms: effective_start,
+            replay_player: self.active_replay.as_ref().map(|r| r.player.clone()),
+            replay_fixed: self.active_replay.as_ref().is_some_and(|r| r.auto_fix),
+            replay_classic: self.active_replay.as_ref().is_some_and(|r| r.classic),
+            replay_orig_miss: self.active_replay.as_ref().map(|r| r.orig_miss).unwrap_or(0),
+            replay_fixed_miss: self.active_replay.as_ref().map(|r| r.fixed_miss).unwrap_or(0),
+            replay_orig_sb: self.active_replay.as_ref().map(|r| r.orig_sb).unwrap_or(0),
+            replay_fixed_sb: self.active_replay.as_ref().map(|r| r.fixed_sb).unwrap_or(0),
         });
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -2848,6 +2889,7 @@ impl WallApp {
         self.fonts = None;
         self.skin = None;
         self.source = None;
+        self.active_replay = None;
         self.window = None;
         #[cfg(windows)]
         if let Some(host) = self.host.take() {
@@ -3584,7 +3626,7 @@ impl WallApp {
     /// 计算可观,放后台不阻塞事件循环;播放/画面全程无感。
     /// `seq` 防过期:切歌/重载后旧结果落地即丢弃。
     fn spawn_pp_backfill(&mut self) {
-        let (Some(game), Some(load), Some(source)) =
+        let (Some(game), Some(_load), Some(source)) =
             (self.game.as_ref(), self.last_load.as_ref(), self.source.as_ref())
         else {
             return;
@@ -3593,16 +3635,39 @@ impl WallApp {
             return; // 加载期已算(PP 开启时加载)或已补算过
         }
         let seq = self.load_seq;
-        let (mods, hidden) = (load.mods, load.visual_mods.resolve_with_track(load.mods).hidden);
+        let (mods, hidden) = (self.track_mods, self.effective_visual_mods().hidden);
+        let forced_visual = self.forced_visual;
+        let active_replay = self.active_replay.clone();
         let source = source.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &source {
-                MapSource::Path { map_path } => {
-                    game::load_autoplay(&map_path.to_string_lossy(), mods, hidden, true)
-                }
-                MapSource::Virtual { text, .. } => {
-                    game::load_autoplay_content(text, mods, hidden, true)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(ar) = &active_replay {
+                    let osu_text = match &source {
+                        MapSource::Path { map_path } => {
+                            std::fs::read_to_string(map_path).map_err(|e| e.to_string())?
+                        }
+                        MapSource::Virtual { text, .. } => text.clone(),
+                    };
+                    crate::replay_repair::load_replay_content(
+                        &osu_text,
+                        &ar.path,
+                        ar.auto_fix,
+                        ar.follow_mods,
+                        ar.track_mods,
+                        forced_visual,
+                        true,
+                    )
+                    .map(|l| l.game_data)
+                } else {
+                    match &source {
+                        MapSource::Path { map_path } => {
+                            game::load_autoplay(&map_path.to_string_lossy(), mods, hidden, true)
+                        }
+                        MapSource::Virtual { text, .. } => {
+                            game::load_autoplay_content(text, mods, hidden, true)
+                        }
+                    }
                 }
             }))
             .unwrap_or_else(|_| Err("PP 补算线程 panic".into()));
@@ -3860,21 +3925,111 @@ fn run_load_worker(
     }
 
     log::info!("[load] 解析谱面: {}", basename_of(&p.path));
-    let eff_visual = p.visual_mods.resolve_with_track(p.mods);
-    let hidden = eff_visual.hidden;
-    let mut game_data = match &source {
-        MapSource::Path { map_path } => {
-            game::load_autoplay(&map_path.to_string_lossy(), p.mods, hidden, pp_display)
-        }
-        MapSource::Virtual { text, .. } => {
-            game::load_autoplay_content(text, p.mods, hidden, pp_display)
+    let mut effective_mods = p.mods;
+    let mut active_replay: Option<ActiveReplay> = None;
+    let mut game_data: Option<game::GameData> = None;
+
+    if !p.replay_paths.is_empty() {
+        let osu_text_opt = match &source {
+            MapSource::Virtual { text, .. } => Some(text.clone()),
+            MapSource::Path { map_path } => std::fs::read_to_string(map_path).ok(),
+        };
+        if let Some(osu_text) = osu_text_opt {
+            for rp in &p.replay_paths {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let rpath = Path::new(rp);
+                match crate::replay_repair::load_replay_content(
+                    &osu_text,
+                    rpath,
+                    p.replay_auto_fix,
+                    p.replay_follow_mods,
+                    p.mods,
+                    p.visual_mods,
+                    pp_display,
+                ) {
+                    Ok(loaded) => {
+                        let mode_str = if loaded.classic { "stable" } else { "lazer" };
+                        if let Some(st) = &loaded.stats {
+                            log::info!(
+                                "[replay] 已加载并优化 {} 的 {mode_str} 回放 ({}, mods={:#x}): 原始 {}/{}/{}/{} ({} SB) -> 修复 {}/{}/{}/{} ({} SB) (时间对齐={} 瞄准={} 滑条={} 转盘={})",
+                                loaded.player,
+                                basename_of(rp),
+                                loaded.effective_mods,
+                                st.orig_300,
+                                st.orig_100,
+                                st.orig_50,
+                                st.orig_miss,
+                                st.orig_sb,
+                                st.fixed_300,
+                                st.fixed_100,
+                                st.fixed_50,
+                                st.fixed_miss,
+                                st.fixed_sb,
+                                st.timing_adjusted,
+                                st.aim_repaired,
+                                st.slider_repaired,
+                                st.spinner_repaired
+                            );
+                        } else {
+                            log::info!(
+                                "[replay] 已加载 {} 的原始 {mode_str} 回放 ({}, mods={:#x})",
+                                loaded.player,
+                                basename_of(rp),
+                                loaded.effective_mods
+                            );
+                        }
+                        effective_mods = loaded.effective_mods;
+                        let (orig_miss, fixed_miss, orig_sb, fixed_sb) = loaded
+                            .stats
+                            .as_ref()
+                            .map(|st| (st.orig_miss, st.fixed_miss, st.orig_sb, st.fixed_sb))
+                            .unwrap_or((0, 0, 0, 0));
+                        active_replay = Some(ActiveReplay {
+                            path: rpath.to_path_buf(),
+                            player: loaded.player,
+                            auto_fix: p.replay_auto_fix,
+                            follow_mods: p.replay_follow_mods,
+                            track_mods: p.mods,
+                            classic: loaded.classic,
+                            orig_miss,
+                            fixed_miss,
+                            orig_sb,
+                            fixed_sb,
+                        });
+                        game_data = Some(loaded.game_data);
+                        break;
+                    }
+                    Err(e) => {
+                        log::info!("[replay] 跳过回放 {}: {e}", basename_of(rp));
+                    }
+                }
+            }
         }
     }
-    .map_err(|e| format!("解析谱面失败: {e}"))?;
-    game_data.traceable = eff_visual.traceable;
-    game_data.lazer_mods.traceable = eff_visual.traceable;
-    game_data.lazer_mods.blinds = eff_visual.blinds;
-    game_data.lazer_mods.no_scope = eff_visual.no_scope;
+
+    let mut game_data = match game_data {
+        Some(g) => g,
+        None => {
+            let eff_visual = p.visual_mods.resolve_with_track(p.mods);
+            let hidden = eff_visual.hidden;
+            let mut g = match &source {
+                MapSource::Path { map_path } => {
+                    game::load_autoplay(&map_path.to_string_lossy(), p.mods, hidden, pp_display)
+                }
+                MapSource::Virtual { text, .. } => {
+                    game::load_autoplay_content(text, p.mods, hidden, pp_display)
+                }
+            }
+            .map_err(|e| format!("解析谱面失败: {e}"))?;
+            g.traceable = eff_visual.traceable;
+            g.lazer_mods.traceable = eff_visual.traceable;
+            g.lazer_mods.blinds = eff_visual.blinds;
+            g.lazer_mods.no_scope = eff_visual.no_scope;
+            g
+        }
+    };
     if cancelled() {
         return Ok(None);
     }
@@ -4050,6 +4205,8 @@ fn run_load_worker(
         audio_path,
         track_duration_ms,
         effective_start,
+        effective_mods,
+        active_replay,
         hs_events,
         loop_events,
         hs_slots,
@@ -4464,7 +4621,7 @@ impl WallApp {
                 }
                 Err(e) => self.out.send(&Event::Error { message: format!("{e:#}") }),
             },
-            Command::Load { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, traceable, flashlight, blinds, no_scope, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
+            Command::Load { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, traceable, flashlight, blinds, no_scope, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, replay_paths, replay_auto_fix, replay_follow_mods, .. } => {
                 self.upscale_quality = upscale_quality.clone();
                 self.upscale = osu_replay_render::UpscaleMode::parse(&upscale);
                 self.monitor_device = monitor_device.filter(|s| !s.trim().is_empty());
@@ -4482,7 +4639,7 @@ impl WallApp {
                 .normalize();
                 self.apply_load(
                     event_loop,
-                    LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, visual_mods, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
+                    LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, visual_mods, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, replay_paths, replay_auto_fix, replay_follow_mods },
                     false,
                 );
             }
@@ -5384,6 +5541,9 @@ mod hits_cache_tests {
             monitor: None,
             monitor_device: None,
             upscale_quality: "m".into(),
+            replay_paths: Vec::new(),
+            replay_auto_fix: true,
+            replay_follow_mods: true,
         };
         let cmds = coalesce_commands(vec![
             mk_load("a.osu"),

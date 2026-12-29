@@ -476,32 +476,82 @@ pub fn display_meta(set: &LazerSet, unicode: bool) -> (String, String) {
     }
 }
 
-pub fn pick_diff<'a>(set: &'a LazerSet, policy: PickPolicy) -> &'a LazerBeatmap {
-    let mut best = &set.beatmaps[0];
+fn pick_diff_from<'a>(
+    mut iter: impl Iterator<Item = &'a LazerBeatmap>,
+    policy: PickPolicy,
+) -> Option<&'a LazerBeatmap> {
+    let mut best = iter.next()?;
     match policy {
         PickPolicy::Hardest => {
-            for b in &set.beatmaps {
+            for b in iter {
                 if b.star_rating > best.star_rating {
                     best = b;
                 }
             }
         }
         PickPolicy::Easiest => {
-            for b in &set.beatmaps {
+            for b in iter {
                 if b.star_rating < best.star_rating {
                     best = b;
                 }
             }
         }
         PickPolicy::Custom(t) => {
-            for b in &set.beatmaps {
+            for b in iter {
                 if (b.star_rating - t).abs() < (best.star_rating - t).abs() {
                     best = b;
                 }
             }
         }
     }
-    best
+    Some(best)
+}
+
+pub fn pick_diff<'a>(set: &'a LazerSet, policy: PickPolicy) -> &'a LazerBeatmap {
+    pick_diff_from(set.beatmaps.iter(), policy).expect("set.beatmaps must be non-empty")
+}
+
+/// 分层难度挑选：先计算每个难度的优先级梯队 `tier(b)`（数值越大越优先），
+/// 仅在最高梯队的难度集合中按 `policy` 挑选。
+pub fn pick_diff_by_tier<'a, F>(
+    set: &'a LazerSet,
+    policy: PickPolicy,
+    mut tier: F,
+) -> &'a LazerBeatmap
+where
+    F: FnMut(&LazerBeatmap) -> u8,
+{
+    let tiers: Vec<u8> = set.beatmaps.iter().map(&mut tier).collect();
+    let max_tier = tiers.iter().copied().max().unwrap_or(0);
+    pick_diff_from(
+        set.beatmaps
+            .iter()
+            .zip(tiers.iter().copied())
+            .filter_map(|(b, t)| (t == max_tier).then_some(b)),
+        policy,
+    )
+    .unwrap_or_else(|| pick_diff(set, policy))
+}
+
+/// 在 `pick_diff` 基础上附加“优先选用有本地回放的难度”：
+/// - `prefer_replay == false`：等价于 `pick_diff(set, policy)`；
+/// - `prefer_replay == true`：若存在至少一个 `has_replay(b) == true` 的难度，
+///   仅在这些难度中按 `policy` 挑选；否则回退到全部难度。
+pub fn pick_diff_prefer_replay<'a, F>(
+    set: &'a LazerSet,
+    policy: PickPolicy,
+    prefer_replay: bool,
+    mut has_replay: F,
+) -> &'a LazerBeatmap
+where
+    F: FnMut(&LazerBeatmap) -> bool,
+{
+    if prefer_replay {
+        if let Some(best) = pick_diff_from(set.beatmaps.iter().filter(|b| has_replay(b)), policy) {
+            return best;
+        }
+    }
+    pick_diff(set, policy)
 }
 
 /// [`pick_diff`] 的离线版:在路径缓存的难度表上按同一策略挑选,
@@ -600,6 +650,131 @@ mod tests {
         assert!(p.tracks.is_empty() && p.order.is_empty());
         assert_eq!(p.pos, 0);
         assert!(p.current().is_none());
+    }
+
+    #[test]
+    fn pick_diff_prefer_replay_respects_policy_and_fallback() {
+        let bm = |sha2: &str, star: f64| LazerBeatmap {
+            sha2: sha2.into(),
+            star_rating: star,
+            ..Default::default()
+        };
+        let set = LazerSet {
+            id: "s".into(),
+            beatmaps: vec![
+                bm("d1", 1.5),
+                bm("d2", 3.0),
+                bm("d3", 4.8),
+                bm("d4", 6.2),
+                bm("d5", 7.5),
+            ],
+            ..Default::default()
+        };
+
+        // 多个难度有回放：仅在有回放难度中按策略挑选
+        let multi = |b: &LazerBeatmap| b.sha2 == "d2" || b.sha2 == "d4";
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Hardest, true, multi).sha2,
+            "d4"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Easiest, true, multi).sha2,
+            "d2"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Custom(4.8), true, multi).sha2,
+            "d4"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Custom(3.5), true, multi).sha2,
+            "d2"
+        );
+
+        // 仅一个难度有回放：无论策略都优先选中它
+        let single = |b: &LazerBeatmap| b.sha2 == "d3";
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Hardest, true, single).sha2,
+            "d3"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Easiest, true, single).sha2,
+            "d3"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Custom(7.5), true, single).sha2,
+            "d3"
+        );
+
+        // 无回放：回退全部难度
+        let none = |_b: &LazerBeatmap| false;
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Hardest, true, none).sha2,
+            "d5"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Easiest, true, none).sha2,
+            "d1"
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Custom(4.9), true, none).sha2,
+            "d3"
+        );
+
+        // 关闭开关：忽略回放状态，与 pick_diff 一致
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Hardest, false, single).sha2,
+            pick_diff(&set, PickPolicy::Hardest).sha2
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Easiest, false, single).sha2,
+            pick_diff(&set, PickPolicy::Easiest).sha2
+        );
+        assert_eq!(
+            pick_diff_prefer_replay(&set, PickPolicy::Custom(7.4), false, single).sha2,
+            pick_diff(&set, PickPolicy::Custom(7.4)).sha2
+        );
+    }
+
+    #[test]
+    fn pick_diff_by_tier_prefers_matching_mod_replay_over_harder_other_replay() {
+        let bm = |sha2: &str, star: f64| LazerBeatmap {
+            sha2: sha2.into(),
+            star_rating: star,
+            ..Default::default()
+        };
+        let set = LazerSet {
+            id: "s".into(),
+            beatmaps: vec![bm("easy", 4.0), bm("dt_ok", 5.2), bm("nomod_hard", 6.5)],
+            ..Default::default()
+        };
+
+        // ★6.5 有其他回放(tier 1)，★5.2 有匹配 DT 回放(tier 2)，★4.0 无回放(tier 0)
+        let with_dt = |b: &LazerBeatmap| match b.sha2.as_str() {
+            "dt_ok" => 2,
+            "nomod_hard" => 1,
+            _ => 0,
+        };
+        assert_eq!(pick_diff_by_tier(&set, PickPolicy::Hardest, with_dt).sha2, "dt_ok");
+
+        // 无 tier 2 时退到 tier 1，按策略选 ★6.5
+        let only_other = |b: &LazerBeatmap| match b.sha2.as_str() {
+            "nomod_hard" => 1,
+            _ => 0,
+        };
+        assert_eq!(
+            pick_diff_by_tier(&set, PickPolicy::Hardest, only_other).sha2,
+            "nomod_hard"
+        );
+
+        // 全 tier 0 时与 pick_diff 一致
+        assert_eq!(
+            pick_diff_by_tier(&set, PickPolicy::Hardest, |_| 0).sha2,
+            pick_diff(&set, PickPolicy::Hardest).sha2
+        );
+        assert_eq!(
+            pick_diff_by_tier(&set, PickPolicy::Easiest, |_| 0).sha2,
+            pick_diff(&set, PickPolicy::Easiest).sha2
+        );
     }
 
     impl Playlist {

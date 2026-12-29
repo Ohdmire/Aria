@@ -90,6 +90,21 @@ pub struct LazerCollection {
     pub md5s: Vec<String>,
 }
 
+/// 本地玩家回放索引项（lazer `class_Score` 或 stable `Data/r` + `Replays/`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalReplay {
+    pub path: String,
+    pub player: String,
+    pub mods: u32,
+    pub lazer_acronyms: Vec<String>,
+    pub total_score: i64,
+    pub accuracy: f64,
+    pub max_combo: i32,
+    pub date_ms: i64,
+    pub is_lazer: bool,
+}
+
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LazerLibrary {
@@ -97,6 +112,9 @@ pub struct LazerLibrary {
     pub collections: Vec<LazerCollection>,
     /// 已安装皮肤(class_Skin,含文件清单;内置皮肤无文件列表,不含)。
     pub skins: Vec<LazerSkin>,
+    /// 本地回放索引：lazer 以 lowercase `beatmap.sha2` 为键，stable 以 lowercase `beatmap.md5` 为键。
+    #[serde(skip_serializing)]
+    pub replays: HashMap<String, Vec<LocalReplay>>,
 }
 
 /// lazer 已安装皮肤(realm class_Skin):名称 + 文件清单(文件名 →
@@ -243,6 +261,17 @@ pub fn parse(realm: &Path) -> Result<LazerLibrary, String> {
     // 文件存在性过滤:曲库里留下
     // 的每个谱面集都必须可物化播放,封面也直接用记录的大小。
     let root = realm.parent().unwrap_or(Path::new(""));
+    if let Err(e) = parse_scores(&mut store, &mut library, root) {
+        log::warn!("realm 回放解析失败（已忽略）: {e}");
+    } else {
+        let total_replays: usize = library.replays.values().map(|v| v.len()).sum();
+        log::info!(
+            "realm 回放:{} 条 / {} 张谱面(累计 {:.2}s)",
+            total_replays,
+            library.replays.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
     retain_playable(&mut library, root);
     // SB/视频标记:在 retain 过滤后的文件清单上判定(blob 缺失的
     // .osb/视频本来也播不了),纯内存一趟,开销可忽略
@@ -456,6 +485,83 @@ fn parse_skins(store: &mut RowStore<'_>, library: &mut LazerLibrary) -> Result<(
         });
     }
     library.skins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(())
+}
+
+/// 解析本地玩家回放（`class_Score`）：仅保留 osu!standard、带有效 `.osr` blob、
+/// 且不含自动化/不支持 Mod 的成绩；按 `(total_score desc, accuracy desc, date_ms desc)` 排序。
+fn parse_scores(store: &mut RowStore<'_>, library: &mut LazerLibrary, root: &Path) -> Result<(), String> {
+    let files_root = root.join("files");
+    if !files_root.is_dir() {
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    store.for_each_row("class_Score", |row| {
+        if !matches!(row.get("DeletePending"), Some(Value::Bool(true))) {
+            rows.push(row);
+        }
+    })?;
+    for row in rows {
+        if ruleset_short_name(store, row.get("Ruleset")) != "osu" {
+            continue;
+        }
+        let beatmap_hash = string_value(row.get("BeatmapHash")).to_ascii_lowercase();
+        if beatmap_hash.is_empty() {
+            continue;
+        }
+        let files = resolve_named_files(store, row.get("Files"))?;
+        let Some(osr) = files
+            .iter()
+            .find(|f| f.filename.to_ascii_lowercase().ends_with(".osr"))
+        else {
+            continue;
+        };
+        let blob_path = files_root.join(blob_relative_path(&osr.hash));
+        let ok = std::fs::metadata(&blob_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !ok {
+            continue;
+        }
+        let mods_json = string_value(row.get("Mods"));
+        let Some((mods, lazer_acronyms)) =
+            crate::replay_repair::legacy_bits_from_lazer_mods_json(&mods_json)
+        else {
+            continue;
+        };
+        let player = match row.get("User") {
+            Some(Value::Link(user_link)) => store
+                .row(user_link)
+                .ok()
+                .flatten()
+                .map(|user| string_value(user.get("Username")))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let total_score = int_value(row.get("TotalScore"), 0);
+        let accuracy = double_value(row.get("Accuracy"), 0.0);
+        let max_combo = int_value(row.get("MaxCombo"), 0) as i32;
+        let date_ms = timestamp_ms(row.get("Date"));
+        library.replays.entry(beatmap_hash).or_default().push(LocalReplay {
+            path: blob_path.to_string_lossy().into_owned(),
+            player,
+            mods,
+            lazer_acronyms,
+            total_score,
+            accuracy,
+            max_combo,
+            date_ms,
+            is_lazer: true,
+        });
+    }
+    for list in library.replays.values_mut() {
+        list.sort_by(|a, b| {
+            b.total_score
+                .cmp(&a.total_score)
+                .then_with(|| b.accuracy.total_cmp(&a.accuracy))
+                .then_with(|| b.date_ms.cmp(&a.date_ms))
+        });
+    }
     Ok(())
 }
 
@@ -837,6 +943,9 @@ Sprite,Background,Centre,\"SB\\Flashy.jpg\",320,240
             upscale_quality: "m".into(),
             monitor: None,
             monitor_device: None,
+            replay_paths: Vec::new(),
+            replay_auto_fix: true,
+            replay_follow_mods: true,
         };
         println!("SMOKE {}", serde_json::to_string(&cmd).unwrap());
     }
@@ -936,6 +1045,34 @@ impl<'a> RowStore<'a> {
             TableData::Bulk(rows) => Ok(rows.clone()),
             TableData::Lazy { .. } => Err(format!("{name} 行数过多，不支持整表载入")),
         }
+    }
+
+    fn for_each_row(&mut self, name: &str, mut f: impl FnMut(Row<'static>)) -> Result<(), String> {
+        let Some(number) = self
+            .group
+            .get_table_names()
+            .iter()
+            .position(|table_name| table_name == name)
+        else {
+            return Ok(());
+        };
+        self.load_table(number)?;
+        match self.tables.get(&number).expect("上面已确保存在") {
+            TableData::Bulk(rows) => {
+                for row in rows {
+                    f(row.clone());
+                }
+            }
+            TableData::Lazy { table, .. } => {
+                let count = table.row_count().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(row) = table.get_row(i) {
+                        f(row.into_owned());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn row(&mut self, link: &Link) -> Result<Option<Row<'static>>, String> {

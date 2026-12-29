@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "aria"
-version = "1.4.9"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -357,7 +357,9 @@ dependencies = [
  "kira",
  "libc",
  "log",
+ "lzma-rs",
  "osu-db",
+ "osu_replay_judge",
  "osu_replay_render",
  "raw-window-handle",
  "realm-db-reader",
